@@ -87,7 +87,17 @@ local function compact_web_history(message, _, included_ids, result_texts)
   }
 end
 
----Handle web fetch raw.
+---Recognize challenge pages without rejecting ordinary forms using CAPTCHA.
+local function is_browser_challenge(body)
+  if not context.looks_like_html(body) then return false end
+  local page = body:lower()
+  return page:find("anomaly.js", 1, true)
+    or page:find("challenge-form", 1, true)
+    or page:find("cf-chl-", 1, true)
+    or page:find("<title>%s*captcha%s*</title>")
+end
+
+---Fetch a response, rejecting HTTP errors and interactive browser challenges.
 ---@param url string
 ---@param method string?
 ---@param headers table?
@@ -116,13 +126,31 @@ local function web_fetch_raw(url, method, headers, body, timeout_ms)
   if not ok then return false, err or "web request failed" end
   local status = tonumber(info and info.status)
   if status and (status < 200 or status >= 300) then
+    local retry_after
+    for name, value in pairs(info and info.headers or {}) do
+      if tostring(name):lower() == "retry-after" then
+        retry_after = type(value) == "table" and table.concat(value, ", ") or tostring(value)
+      end
+    end
+    local detail = tostring(response or "")
+    if context.looks_like_html(detail) then
+      detail = "The server returned an HTML error page."
+    else
+      detail = detail:sub(1, 2048)
+    end
     return false, string.format(
-      "HTTP %d\nurl: %s\nheaders:\n%s\nbody:\n%s",
+      "HTTP %d%s\nurl: %s%s\n%s",
       status,
+      status == 429 and " (rate limited; do not immediately repeat this request)" or "",
       tostring(info and info.url or url),
-      context.format_headers(info and info.headers),
-      context.limited(response or "")
+      retry_after and "\nRetry-After: " .. retry_after:sub(1, 256) or "",
+      detail
     )
+  end
+  if is_browser_challenge(tostring(response or "")) then
+    return false, "The server requires a CAPTCHA or browser challenge. "
+      .. "Use another source; do not immediately repeat the request.\nurl: "
+      .. tostring(info and info.url or url)
   end
   return true, {
     status = status or "",
@@ -288,13 +316,11 @@ function webtools.web_search(query, limit, timeout_ms)
     output = table.concat(rows, "\n\n")
   elseif context.looks_like_html(body) then
     output = extract_html_search_results(body, limit)
-      or table.concat({
-        "No search results could be extracted from the HTML page. Raw HTML follows.",
-        "Fetched URL: " .. tostring(result.url or request_url),
-        "Response bytes: " .. tostring(#body),
-        "",
-        body
-      }, "\n")
+    if not output then
+      return false, "No search results could be extracted from the HTML page. "
+        .. "The provider may require a browser or a different results parser.\nurl: "
+        .. tostring(result.url or request_url)
+    end
   else
     output = body
   end
@@ -318,7 +344,14 @@ function webtools.web_find(url, pattern, plain, timeout_ms)
   local use_plain = plain == nil or plain == true or plain == "true"
   local line_no = 1
   for line in ((result.body or "") .. "\n"):gmatch("(.-)\n") do
-    local matched = use_plain and line:find(pattern, 1, true) or line:find(pattern)
+    local matched
+    if use_plain then
+      matched = line:find(pattern, 1, true)
+    else
+      local valid
+      valid, matched = pcall(string.find, line, pattern)
+      if not valid then return false, "invalid Lua pattern: " .. tostring(matched) end
+    end
     if matched then
       table.insert(out, string.format("%d:%s", line_no, line))
       if #out >= 50 then break end

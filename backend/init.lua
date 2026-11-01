@@ -8,6 +8,7 @@ local Object = require "core.object"
 ---@field name string
 ---@field cancelled boolean
 ---@field active boolean
+---@field request_id integer
 ---@field super core.object
 local Backend = Object:extend()
 
@@ -17,6 +18,7 @@ function Backend:new(name)
   self.name = name or "backend"
   self.cancelled = false
   self.cancel_epoch = 0
+  self.request_id = 0
   self.active = false
 end
 
@@ -35,9 +37,12 @@ function Backend:is_cancelled(epoch)
 end
 
 ---Mark a new provider request as active and clear cancellation state.
+---@return integer request_id Generation used to ignore callbacks from older requests
 function Backend:begin_request()
   self.cancelled = false
   self.active = true
+  self.request_id = (self.request_id or 0) + 1
+  return self.request_id
 end
 
 ---Mark the current provider request as finished.

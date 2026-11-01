@@ -232,6 +232,7 @@ test.describe("assistant http backend", function()
       options.on_header({ status = 200 })
       options.on_chunk('data: {"choices":[{"delta":{"content":"hel"}}]}\n\n')
       options.on_chunk('data: {"choices":[{"delta":{"content":"lo"}}]}\n\n')
+      options.on_chunk('data: [DONE]\n\n')
       options.on_done(true, nil, nil, { status = 200 })
     end
 
@@ -403,6 +404,7 @@ test.describe("assistant http backend", function()
       options.on_chunk('data: {"choices":[{"delta":{"content":"hel"}}]}\n\n')
       raw_during_stream = conversation:raw_responses_text()
       options.on_chunk('data: {"choices":[{"delta":{"content":"lo"}}]}\n\n')
+      options.on_chunk('data: [DONE]\n\n')
       options.on_done(true, nil, nil, { status = 200 })
     end
 
@@ -568,6 +570,7 @@ test.describe("assistant http backend", function()
       options.on_header({ status = 200 })
       options.on_chunk('data: {"type":"response.output_text.delta","delta":"hel"}\r\n\r\n')
       options.on_chunk('data: {"type":"response.output_text.delta","delta":"lo"}\r\n\r\n')
+      options.on_chunk('data: {"type":"response.completed","response":{"status":"completed"}}\r\n\r\n')
       options.on_done(true, nil, nil, { status = 200 })
     end
 
@@ -1275,7 +1278,7 @@ test.describe("assistant http backend", function()
     test.equal(response, "done")
     test.equal(second_body.stream, false)
     test.equal(second_body.messages[#second_body.messages].role, "tool")
-    test.equal(second_body.messages[#second_body.messages].content:find("Use this result to answer", 1, true) ~= nil, true)
+    test.equal(second_body.messages[#second_body.messages].content:find("Use this result to answer", 1, true), nil)
     test.equal(conversation.messages[#conversation.messages].role, "tool_result")
   end)
 
@@ -4045,7 +4048,7 @@ test.describe("assistant http backend", function()
     test.equal(executed, 1)
     test.equal(response, "listed once")
     test.equal(second_body.messages[#second_body.messages].role, "tool")
-    test.equal(second_body.messages[#second_body.messages].content:find("Use this result to answer", 1, true) ~= nil, true)
+    test.equal(second_body.messages[#second_body.messages].content:find("Use this result to answer", 1, true), nil)
     test.equal(third_body.messages[#third_body.messages].role, "tool")
     test.equal(
       third_body.messages[#third_body.messages].content:find("a.lua", 1, true) ~= nil,
@@ -4346,6 +4349,7 @@ test.describe("assistant http backend", function()
           item_id = "fc_1",
           arguments = "{\"query\":\"x\"}"
         }))
+        options.on_chunk(event({ type = "response.completed", response = { status = "completed" } }))
         options.on_done(true, nil, nil, { status = 200 })
       else
         second_body = json.decode(options.body)

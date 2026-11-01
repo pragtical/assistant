@@ -223,7 +223,7 @@ config.plugins.assistant = common.merge({
     },
     {
       label = "Auto Compact Min Input Tokens",
-      description = "Minimum reported input/context tokens required before automatic local compaction can run.",
+      description = "Minimum reported tokens for fallback compaction when the context window is unknown. Ignored when a context window is available.",
       path = "auto_compact_min_input_tokens",
       type = "number",
       default = 50000,
@@ -231,7 +231,7 @@ config.plugins.assistant = common.merge({
     },
     {
       label = "Auto Compact Max Input Tokens",
-      description = "Reported input/context token ceiling that triggers automatic local compaction even before the context threshold is reached. Set 0 to disable.",
+      description = "Fallback token limit used only when the context window is unknown. Known windows always use Auto Compact Threshold. Set 0 to disable fallback compaction.",
       path = "auto_compact_max_input_tokens",
       type = "number",
       default = 200000,
@@ -892,9 +892,22 @@ command.add(nil, {
   end
 })
 
+command.add(function()
+  local view = PromptView.active_conversation_view()
+  return view ~= nil and core.active_view == view.prompt, view
+end, {
+  ["assistant-conversation:previous-prompt"] = function(view) view:navigate_prompt_history(-1) end,
+  ["assistant-conversation:next-prompt"] = function(view) view:navigate_prompt_history(1) end
+})
+
 command.add(PromptView.active_predicate, {
   ["assistant-conversation:send"] = function(view)
-    view:submit()
+    local panel = view.request_panel
+    if panel:is_visible() and (core.active_view == panel or core.active_view == panel.input.textview) then
+      panel:submit()
+    else
+      view:submit()
+    end
   end
 })
 
@@ -922,6 +935,15 @@ command.add(PromptView.active_predicate, {
   end,
   ["assistant-conversation:clear-prompt"] = function(view)
     view:clear_prompt()
+  end,
+  ["assistant-conversation:edit-queued-prompt"] = function(view)
+    view:edit_queued_prompt()
+  end,
+  ["assistant-conversation:toggle-prompt-queue"] = function(view)
+    view:toggle_prompt_queue()
+  end,
+  ["assistant-conversation:remove-queued-prompt"] = function(view)
+    view:remove_queued_prompt(view.queue_panel.list:get_selected())
   end,
   ["assistant-conversation:cycle-mode"] = function(view)
     view:cycle_collaboration_mode()
@@ -987,13 +1009,16 @@ keymap.add {
   ["ctrl+enter"] = "assistant-conversation:send",
   ["ctrl+return"] = "assistant-conversation:send",
   ["ctrl+m"] = "assistant-conversation:select-model",
-  ["shift+tab"] = "assistant-conversation:cycle-mode",
-  ["escape"] = "assistant-conversation:cancel",
+  ["shift+tab"] = { "assistant-request:previous-input", "assistant-conversation:cycle-mode" },
+  ["escape"] = { "assistant-request:dismiss", "assistant-conversation:cancel" },
   ["ctrl+alt+enter"] = "assistant-conversation:respond-to-request",
   ["ctrl+alt+return"] = "assistant-conversation:respond-to-request",
   ["ctrl+alt+u"] = "assistant-conversation:insert-file",
   ["ctrl+shift+u"] = "assistant-conversation:insert-project-file",
-  ["ctrl+backspace"] = "assistant-conversation:clear-prompt"
+  ["ctrl+backspace"] = "assistant-conversation:clear-prompt",
+  ["ctrl+alt+up"] = "assistant-conversation:edit-queued-prompt",
+  ["ctrl+up"] = "assistant-conversation:previous-prompt",
+  ["ctrl+down"] = "assistant-conversation:next-prompt"
 }
 
 return assistant

@@ -7,6 +7,7 @@ local permission = require "plugins.assistant.permission"
 local tool_router = {}
 
 local PLAN_TOOL_NAMES = {
+  conversation_history = true,
   file_info = true,
   forget = true,
   git_diff = true,
@@ -28,6 +29,7 @@ local PLAN_TOOL_NAMES = {
 }
 
 local IMPLEMENTATION_TOOL_NAMES = {
+  conversation_history = true,
   edit = true,
   exec_command = true,
   file_info = true,
@@ -53,6 +55,7 @@ local IMPLEMENTATION_TOOL_NAMES = {
 }
 
 local BUILTIN_TOOL_NAMES = {
+  conversation_history = true,
   apply_patch = true,
   edit = true,
   exec_command = true,

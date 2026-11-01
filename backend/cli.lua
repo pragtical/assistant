@@ -54,8 +54,9 @@ local function collect_event(agent, conversation, event, state, callback)
     end
   elseif event.type == "turn.completed" then
     state.usage = agent:parse_usage(event)
-  elseif event.type == "error" then
-    state.error = event.message or event.error or "cli request failed"
+  elseif event.type == "error" or event.type == "turn.failed" then
+    local err = event.error
+    state.error = event.message or (type(err) == "table" and err.message or err) or "cli request failed"
   end
 end
 
@@ -64,7 +65,11 @@ end
 ---@param conversation assistant.Conversation
 ---@param callback fun(ok: boolean, err?: string, text?: string, meta?: table)
 function CliBackend:send(agent, conversation, callback)
-  self:begin_request()
+  local request_id = self:begin_request()
+  local cancel_epoch = self.cancel_epoch
+  local function is_cancelled()
+    return request_id ~= self.request_id or self:is_cancelled(cancel_epoch)
+  end
   agent:set_loading(true)
   conversation:set_status("running")
 
@@ -97,47 +102,52 @@ function CliBackend:send(agent, conversation, callback)
     local stdout = ""
     local stderr = {}
     local state = { response = "" }
+    local function on_event(event)
+      if not is_cancelled() then
+        collect_event(agent, conversation, event, state, callback)
+      end
+    end
 
-    while proc:running() and not self:is_cancelled() do
+    while proc:running() and not is_cancelled() do
       local out = proc:read_stdout(READ_SIZE)
       if out and out ~= "" then
-        stdout = parse_jsonl(stdout .. out, function(event)
-          collect_event(agent, conversation, event, state, callback)
-        end)
+        stdout = parse_jsonl(stdout .. out, on_event)
       end
       local err = proc:read_stderr(READ_SIZE)
       if err and err ~= "" then table.insert(stderr, err) end
       coroutine.yield(0.02)
     end
 
-    if self:is_cancelled() and proc:running() then
+    if is_cancelled() and proc:running() then
       proc:terminate()
     end
 
     local out = proc:read_stdout(READ_SIZE)
     while out and out ~= "" do
-      stdout = parse_jsonl(stdout .. out, function(event)
-        collect_event(agent, conversation, event, state, callback)
-      end)
+      stdout = parse_jsonl(stdout .. out, on_event)
       out = proc:read_stdout(READ_SIZE)
     end
+    if stdout ~= "" then parse_jsonl(stdout .. "\n", on_event) end
     local err = proc:read_stderr(READ_SIZE)
     while err and err ~= "" do
       table.insert(stderr, err)
       err = proc:read_stderr(READ_SIZE)
     end
 
+    if request_id ~= self.request_id then return end
     self.proc = nil
     self:finish_request()
     agent:set_loading(false)
 
     local code = proc:returncode()
-    if self:is_cancelled() then
+    if is_cancelled() then
       conversation:set_status("cancelled")
       callback(false, "request cancelled")
     elseif state.error or (code and code ~= 0) then
       conversation:set_status("error")
-      callback(false, state.error or table.concat(stderr):gsub("^%s+", ""):gsub("%s+$", "") or "cli request failed")
+      local diagnostic = table.concat(stderr):match("^%s*(.-)%s*$")
+      callback(false, state.error or (diagnostic ~= "" and diagnostic)
+        or string.format("CLI agent exited with code %s", tostring(code)))
     else
       conversation:set_status("idle")
       callback(true, nil, state.response or "", {

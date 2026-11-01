@@ -71,6 +71,7 @@ function misctools.tool_catalog(category, selected_names)
       { "forget", "forget(id) - delete an exact memory id when it is wrong, obsolete, superseded, or no longer applicable" }
     },
     interaction = {
+      { "conversation_history", "conversation_history(query?, offset?, limit?, text_offset?, end_index?) - search/page the current original transcript, including pre-compaction messages" },
       { "request_user_input", "request_user_input(questions) - ask the user structured questions" },
       { "implement_plan", "implement_plan() - ask whether to switch from Plan mode to Implementation mode and start implementing" },
       { "update_plan", "update_plan(explanation?, plan) - update the visible task plan" },

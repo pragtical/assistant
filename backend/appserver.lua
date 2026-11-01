@@ -12,6 +12,7 @@ local Tool = require "plugins.assistant.tool"
 ---@field initialized boolean
 ---@field next_id integer
 ---@field pending table
+---@field sending boolean Whether a turn reader is still consuming the process
 local AppServerBackend = Backend:extend()
 
 local READ_SIZE = 1024 * 8
@@ -122,6 +123,7 @@ function AppServerBackend:new()
   self.active_thread_id = nil
   self.active_turn_id = nil
   self.interrupting = false
+  self.sending = false
 end
 
 ---Request cancellation for the active turn or terminate the backend request.
@@ -425,10 +427,10 @@ local function defer_until_idle(self, callback, timeout)
   timeout = timeout or 30
   core.add_background_thread(function()
     local started = system.get_time()
-    while self.active and system.get_time() - started < timeout do
+    while (self.active or self.sending) and system.get_time() - started < timeout do
       coroutine.yield(0.05)
     end
-    if self.active then
+    if self.active or self.sending then
       callback(false, "codex app-server is busy")
       return
     end
@@ -452,7 +454,7 @@ end
 
 ---Handle wait for response.
 local function wait_for_response(self, agent, method, params, callback, parse_result)
-  if self.active then
+  if self.active or self.sending then
     defer_until_idle(self, function(ok, err)
       if ok then
         wait_for_response(self, agent, method, params, callback, parse_result)
@@ -591,7 +593,7 @@ function AppServerBackend:prepare(agent, conversation, callback)
     if callback then callback(true) end
     return
   end
-  if self.active then
+  if self.active or self.sending then
     if callback then callback(false, "codex app-server is busy") end
     return
   end
@@ -1118,16 +1120,9 @@ local function apply_message(agent, conversation, msg, state, callback)
       state.interrupted = true
       state.done = true
       set_conversation_status(conversation, "cancelled")
-    elseif status == "ready" and state.started_turn and not state.done and not has_pending_interaction(state) then
+    elseif (status == "ready" or status == "idle") and not has_pending_interaction(state) then
+      -- Only turn/completed is terminal; status notifications can arrive first.
       set_conversation_status(conversation, "idle")
-      state.done = true
-      state.active_turn_id = nil
-      state.backend.active_turn_id = nil
-    elseif status == "idle" and state.started_turn and not state.done and not has_pending_interaction(state) then
-      state.done = true
-      set_conversation_status(conversation, "idle")
-      state.active_turn_id = nil
-      state.backend.active_turn_id = nil
     end
   elseif msg.method == "mcpServer/startupStatus/updated" then
     local params = msg.params or {}
@@ -1137,8 +1132,15 @@ local function apply_message(agent, conversation, msg, state, callback)
       set_conversation_status(conversation, "working")
     end
   elseif msg.method == "error" then
-    local err = msg.params and msg.params.error or msg.error
-    state.error = type(err) == "table" and err.message or err or "codex app-server error"
+    local params = msg.params or {}
+    local err = params.error or msg.error
+    local message = type(err) == "table" and err.message or err or "codex app-server error"
+    if params.willRetry then
+      upsert_activity(conversation, "Codex is retrying: " .. tostring(message), "provider-retry")
+      emit_update(callback, state, state.response, { partial = true, event = "activity_update" }, true)
+    else
+      state.error = message
+    end
   elseif msg.method == "turn/completed" then
     local turn = msg.params and msg.params.turn
     if turn and turn.id then state.done_turn_id = turn.id end
@@ -1161,7 +1163,7 @@ end
 ---@param conversation assistant.Conversation
 ---@param callback fun(ok: boolean, errmsg?: string, response?: string, meta?: table)
 function AppServerBackend:send(agent, conversation, callback)
-  if self.active then
+  if self.active or self.sending then
     defer_until_idle(self, function(ok, err)
       if ok then
         self:send(agent, conversation, callback)
@@ -1173,12 +1175,14 @@ function AppServerBackend:send(agent, conversation, callback)
   end
 
   self:begin_request()
+  self.sending = true
   agent:set_loading(true)
   conversation:set_status("starting")
   local log_conversation = conversation
 
   local ok, errmsg = self:start_server(agent, conversation)
   if not ok then
+    self.sending = false
     self:finish_request()
     agent:set_loading(false)
     conversation:set_status("error")
@@ -1246,7 +1250,8 @@ function AppServerBackend:send(agent, conversation, callback)
         local params
         if method == "thread/resume" then
           params = {
-            threadId = conversation.codex_thread_id
+            threadId = conversation.codex_thread_id,
+            excludeTurns = true
           }
         else
           params = {
@@ -1299,8 +1304,7 @@ function AppServerBackend:send(agent, conversation, callback)
       end
 
       local timeout = system.get_time() - (state.last_activity_at or state.started_at)
-      if state.started_turn
-        and not has_pending_interaction(state)
+      if not has_pending_interaction(state)
         and timeout > SEND_REQUEST_TIMEOUT
         and not state.error
         and not state.done
@@ -1336,6 +1340,7 @@ function AppServerBackend:send(agent, conversation, callback)
       self.proc:terminate()
     end
 
+    self.sending = false
     agent:set_loading(false)
     self:finish_request()
 
@@ -1416,6 +1421,10 @@ end
 ---@param agent assistant.agent.Codex
 ---@param callback fun(ok: boolean, errmsg?: string, models?: string[])
 function AppServerBackend:list_models(agent, callback)
+  if self.active or self.sending then
+    callback(false, "codex app-server is busy")
+    return
+  end
   self:begin_request()
   agent:set_loading(true)
 
@@ -1523,7 +1532,7 @@ function AppServerBackend:compact(agent, conversation, callback)
     callback(false, "Codex conversation has no app-server thread to compact yet")
     return
   end
-  if self.active then
+  if self.active or self.sending then
     callback(false, "codex app-server is busy")
     return
   end
@@ -1627,7 +1636,7 @@ function AppServerBackend:rename_conversation(agent, conversation, title, callba
     callback(true)
     return
   end
-  if self.active then
+  if self.active or self.sending then
     callback(false, "codex app-server is busy")
     return
   end

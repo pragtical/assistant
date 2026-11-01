@@ -6,6 +6,7 @@ local keymap = require "core.keymap"
 local style = require "core.style"
 local MessageBox = require "widget.messagebox"
 local PromptView = require "plugins.assistant.promptview"
+local RequestPanel = require "plugins.assistant.ui.requestpanel"
 local process_tools = require "plugins.assistant.tool.process"
 local Conversation = require "plugins.assistant.conversation"
 local Agent = require "plugins.assistant.agent"
@@ -1880,7 +1881,7 @@ test.describe("assistant prompt view", function()
     test.equal(view.conversation:last().message, "done")
   end)
 
-  test.it("does not auto-compact below minimum input tokens", function()
+  test.it("does not auto-compact below minimum fallback input tokens", function()
     local old_auto_compact = config.plugins.assistant.auto_compact
     local old_threshold = config.plugins.assistant.auto_compact_threshold
     local old_min_new = config.plugins.assistant.auto_compact_min_new_messages
@@ -1889,12 +1890,13 @@ test.describe("assistant prompt view", function()
     config.plugins.assistant.auto_compact = true
     config.plugins.assistant.auto_compact_threshold = 0.5
     config.plugins.assistant.auto_compact_min_input_tokens = 1000
-    config.plugins.assistant.auto_compact_max_input_tokens = 0
+    config.plugins.assistant.auto_compact_max_input_tokens = 800
     config.plugins.assistant.auto_compact_min_new_messages = 1
 
     local agent = Ollama()
     local conversation = Conversation(agent, "/tmp")
-    conversation:set_usage({ total_tokens = 900, context = 1000 })
+    agent.options.context, agent.model_metadata.context_window, conversation.options.context = nil, nil, nil
+    conversation:set_usage({ total_tokens = 900 })
     local compacted = false
     local sent = false
     local view = PromptView({
@@ -1925,7 +1927,7 @@ test.describe("assistant prompt view", function()
     test.equal(sent, true)
   end)
 
-  test.it("auto-compacts when maximum input tokens are reached", function()
+  test.it("auto-compacts when fallback maximum input tokens are reached", function()
     local old_auto_compact = config.plugins.assistant.auto_compact
     local old_threshold = config.plugins.assistant.auto_compact_threshold
     local old_min_new = config.plugins.assistant.auto_compact_min_new_messages
@@ -1939,7 +1941,8 @@ test.describe("assistant prompt view", function()
 
     local agent = Ollama()
     local conversation = Conversation(agent, "/tmp")
-    conversation:set_usage({ total_tokens = 200, context = 1000 })
+    agent.options.context, agent.model_metadata.context_window, conversation.options.context = nil, nil, nil
+    conversation:set_usage({ total_tokens = 200 })
     local compacted = false
     local view = PromptView({
       agent = agent,
@@ -2364,6 +2367,7 @@ test.describe("assistant prompt view", function()
     test.equal(view.status.label:find("1 queued", 1, true) ~= nil, true)
 
     callbacks[1](true, nil, "first response", { done = true })
+    run_core_threads_until(function() return send_count == 2 end)
 
     test.equal(send_count, 2)
     test.equal(#view.prompt_queue, 0)
@@ -2402,7 +2406,7 @@ test.describe("assistant prompt view", function()
     test.equal(#view.prompt_queue, 1)
   end)
 
-  test.it("clears queued prompts on cancellation", function()
+  test.it("preserves queued prompts paused on cancellation", function()
     local agent = Codex()
     local view = PromptView({
       agent = agent,
@@ -2419,7 +2423,8 @@ test.describe("assistant prompt view", function()
     view:submit()
     view:cancel()
 
-    test.equal(#view.prompt_queue, 0)
+    test.equal(#view.prompt_queue, 1)
+    test.equal(view.prompt_queue_paused, true)
     test.equal(view.active_prompt_turn, false)
   end)
 
@@ -2573,8 +2578,8 @@ test.describe("assistant prompt view", function()
   end)
 
   test.it("does not add an empty assistant message before user-input requests", function()
-    local old_enter = core.command_view.enter
-    core.command_view.enter = function() end
+    local old_enter = RequestPanel.enter
+    RequestPanel.enter = function() end
 
     local agent = Codex()
     local callback
@@ -2601,7 +2606,7 @@ test.describe("assistant prompt view", function()
       }
     })
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
 
     test.equal(view.pending_assistant, nil)
     test.equal(view.pending_user_input_request.id, "input-1")
@@ -2906,8 +2911,8 @@ test.describe("assistant prompt view", function()
   end)
 
   test.it("keeps tool results before the assistant reply", function()
-    local old_enter = core.command_view.enter
-    core.command_view.enter = function() end
+    local old_enter = RequestPanel.enter
+    RequestPanel.enter = function() end
 
     local agent = Ollama()
     local callback
@@ -2936,7 +2941,7 @@ test.describe("assistant prompt view", function()
     view.conversation:add("tool_result", "Tool: list\nStatus: ok\nResult:\na.lua", { autosave = false })
     callback(true, nil, "listed files", { done = true })
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
 
     test.equal(view.conversation.messages[2].meta.environment_context, true)
     test.equal(view.conversation.messages[3].role, "user")
@@ -2947,8 +2952,8 @@ test.describe("assistant prompt view", function()
   end)
 
   test.it("starts a new assistant message after streamed tool results", function()
-    local old_enter = core.command_view.enter
-    core.command_view.enter = function() end
+    local old_enter = RequestPanel.enter
+    RequestPanel.enter = function() end
 
     local agent = Ollama()
     local callback
@@ -2979,7 +2984,7 @@ test.describe("assistant prompt view", function()
     callback(true, nil, "# SDL3\nFinal answer", { partial = true })
     callback(true, nil, "# SDL3\nFinal answer", { done = true })
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
 
     test.equal(view.conversation.messages[4].role, "assistant")
     test.equal(view.conversation.messages[4].message, "I'll fetch it.")
@@ -2990,8 +2995,8 @@ test.describe("assistant prompt view", function()
   end)
 
   test.it("finalizes streamed assistant preambles before tool calls", function()
-    local old_enter = core.command_view.enter
-    core.command_view.enter = function() end
+    local old_enter = RequestPanel.enter
+    RequestPanel.enter = function() end
 
     local agent = Ollama()
     local callback
@@ -3019,7 +3024,7 @@ test.describe("assistant prompt view", function()
       }
     })
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
 
     test.equal(view.conversation.messages[4].role, "assistant")
     test.equal(view.conversation.messages[4].message, "Let")
@@ -3028,8 +3033,8 @@ test.describe("assistant prompt view", function()
   end)
 
   test.it("rebuilds streamed preamble markdown before showing tool activity", function()
-    local old_enter = core.command_view.enter
-    core.command_view.enter = function() end
+    local old_enter = RequestPanel.enter
+    RequestPanel.enter = function() end
 
     local agent = Ollama()
     local callback
@@ -3059,7 +3064,7 @@ test.describe("assistant prompt view", function()
       }
     })
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
 
     local preamble = "Let me explore the project to give you a good overview."
     test.equal(view.conversation.messages[4].role, "assistant")
@@ -3069,8 +3074,8 @@ test.describe("assistant prompt view", function()
   end)
 
   test.it("keeps transcript following bottom when streamed text becomes a tool request", function()
-    local old_enter = core.command_view.enter
-    core.command_view.enter = function() end
+    local old_enter = RequestPanel.enter
+    RequestPanel.enter = function() end
 
     local agent = Ollama()
     local callback
@@ -3104,15 +3109,15 @@ test.describe("assistant prompt view", function()
       }
     })
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
 
     test.equal(scrolls >= 1, true)
     test.equal(view.streaming_transcript_follow_bottom, true)
   end)
 
   test.it("keeps current scroll when tool request arrives after manual scroll up", function()
-    local old_enter = core.command_view.enter
-    core.command_view.enter = function() end
+    local old_enter = RequestPanel.enter
+    RequestPanel.enter = function() end
 
     local agent = Ollama()
     local callback
@@ -3154,7 +3159,7 @@ test.describe("assistant prompt view", function()
       }
     })
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
 
     test.equal(scrolls, 0)
     test.equal(view.transcript.scroll.y, 250)
@@ -3184,10 +3189,10 @@ test.describe("assistant prompt view", function()
     test.equal(view.conversation:last().role, "user")
   end)
 
-  test.it("answers assistant user-input requests through command view suggestions", function()
-    local old_enter = core.command_view.enter
+  test.it("answers assistant user-input requests through inline request choices", function()
+    local old_enter = RequestPanel.enter
     local entered_label
-    core.command_view.enter = function(_, label, options)
+    RequestPanel.enter = function(_, label, options)
       entered_label = label
       local suggestions = options.suggest("")
       options.submit("Yes", suggestions[1])
@@ -3227,7 +3232,7 @@ test.describe("assistant prompt view", function()
       }
     })
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
 
     test.equal(entered_label, "Answer")
     test.equal(view.conversation:last().role, "assistant")
@@ -3242,9 +3247,9 @@ test.describe("assistant prompt view", function()
   end)
 
   test.it("shows string options for assistant user-input requests", function()
-    local old_enter = core.command_view.enter
+    local old_enter = RequestPanel.enter
     local entered_suggestions
-    core.command_view.enter = function(_, label, options)
+    RequestPanel.enter = function(_, label, options)
       test.equal(label, "Answer")
       entered_suggestions = options.suggest("")
       options.submit("No", entered_suggestions[2])
@@ -3275,7 +3280,7 @@ test.describe("assistant prompt view", function()
       }
     })
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
 
     test.equal(#entered_suggestions, 2)
     test.equal(entered_suggestions[1].text, "Yes")
@@ -3284,13 +3289,6 @@ test.describe("assistant prompt view", function()
   end)
 
   test.it("does not duplicate displayed user-input questions when reopened", function()
-    local old_enter = core.command_view.enter
-    local enter_count = 0
-    core.command_view.enter = function(_, _, options)
-      enter_count = enter_count + 1
-      options.cancel(true)
-    end
-
     local agent = Codex()
     local view = PromptView({
       agent = agent,
@@ -3311,9 +3309,9 @@ test.describe("assistant prompt view", function()
     }
 
     view:handle_user_input_request(request)
+    view.request_panel:dismiss()
+    test.equal(view.request_panel:is_visible(), false)
     view:respond_to_pending_request()
-
-    core.command_view.enter = old_enter
 
     local displayed = 0
     for _, message in ipairs(view.conversation.messages) do
@@ -3321,18 +3319,12 @@ test.describe("assistant prompt view", function()
         displayed = displayed + 1
       end
     end
-    test.equal(enter_count, 2)
+    test.equal(view.request_panel:is_visible(), true)
+    test.equal(view.pending_user_input_request, request)
     test.equal(displayed, 1)
   end)
 
-  test.it("answers assistant approval requests through a confirmation dialog", function()
-    local old_warning = MessageBox.warning
-    local dialog_title
-    MessageBox.warning = function(title, _, callback)
-      dialog_title = title
-      callback(nil, 1)
-    end
-
+  test.it("answers assistant approval requests through the inline panel", function()
     local agent = Codex()
     local resolved
     local view = PromptView({
@@ -3359,17 +3351,17 @@ test.describe("assistant prompt view", function()
       body = "Run make test?"
     })
 
-    MessageBox.warning = old_warning
-
-    test.equal(dialog_title, "Approve Command")
+    test.equal(view.interaction_current.title, "Approve Command")
+    test.equal(resolved, nil)
+    test.ok(view.request_panel:submit())
     test.equal(resolved.agent, agent)
     test.equal(resolved.conversation, view.conversation)
     test.equal(resolved.decision, "accept")
   end)
 
   test.it("switches to implementation mode when implement plan action is selected", function()
-    local old_enter = core.command_view.enter
-    core.command_view.enter = function(_, label, options)
+    local old_enter = RequestPanel.enter
+    RequestPanel.enter = function(_, label, options)
       test.equal(label, "Plan action")
       local suggestions = options.suggest("")
       test.equal(suggestions[1].text, "Implement Plan")
@@ -3403,7 +3395,7 @@ test.describe("assistant prompt view", function()
       prompt = "Implement this approved plan."
     })
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
     test.equal(conversation.collaboration_mode, "implementation")
     test.equal(sent.agent, agent)
     test.equal(sent.conversation, conversation)
@@ -3414,8 +3406,8 @@ test.describe("assistant prompt view", function()
   end)
 
   test.it("can save a plan memory and start implementation from plan action", function()
-    local old_enter = core.command_view.enter
-    core.command_view.enter = function(_, label, options)
+    local old_enter = RequestPanel.enter
+    RequestPanel.enter = function(_, label, options)
       test.equal(label, "Plan action")
       local suggestions = options.suggest("")
       options.submit("Both", suggestions[3])
@@ -3443,7 +3435,7 @@ test.describe("assistant prompt view", function()
       prompt = "Implement this approved plan."
     })
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
 
     local memories = Conversation.list_memories(root)
     test.equal(#memories, 1)
@@ -3453,9 +3445,9 @@ test.describe("assistant prompt view", function()
   end)
 
   test.it("uses plan action selector for implement_plan tool events", function()
-    local old_enter = core.command_view.enter
+    local old_enter = RequestPanel.enter
     local entered = false
-    core.command_view.enter = function(_, label, options)
+    RequestPanel.enter = function(_, label, options)
       entered = true
       test.equal(label, "Plan action")
       local suggestions = options.suggest("")
@@ -3487,27 +3479,14 @@ test.describe("assistant prompt view", function()
       }
     })
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
 
     test.equal(entered, true)
     test.equal(conversation.collaboration_mode, "plan")
     test.equal(conversation.messages[#conversation.messages].meta.implement_plan_declined, true)
   end)
 
-  test.it("reopens pending plan action after command view cancel", function()
-    local old_enter = core.command_view.enter
-    local enters = 0
-    core.command_view.enter = function(_, label, options)
-      enters = enters + 1
-      test.equal(label, "Plan action")
-      local suggestions = options.suggest("")
-      if enters == 1 then
-        options.cancel(true)
-      else
-        options.submit("Implement Plan", suggestions[1])
-      end
-    end
-
+  test.it("reopens pending plan action after dismissing the inline request", function()
     local agent = Ollama()
     local conversation = Conversation(agent, "/tmp")
     conversation.collaboration_mode = "plan"
@@ -3532,26 +3511,20 @@ test.describe("assistant prompt view", function()
       prompt = "Implement this approved plan."
     })
     local pending = view.pending_implement_plan_request
+    view.request_panel:dismiss()
     local responded = view:respond_to_pending_request()
-
-    core.command_view.enter = old_enter
+    test.equal(view.request_panel:is_visible(), true)
+    test.ok(view.request_panel:submit())
 
     test.equal(pending.prompt, "Implement this approved plan.")
     test.equal(responded, true)
-    test.equal(enters, 2)
     test.equal(view.pending_implement_plan_request, nil)
     test.equal(conversation.collaboration_mode, "implementation")
     test.equal(sent.agent, agent)
     test.equal(sent.conversation, conversation)
   end)
 
-  test.it("resolves burst approval dialogs against their original requests", function()
-    local old_warning = MessageBox.warning
-    local callbacks = {}
-    MessageBox.warning = function(_, _, callback)
-      callbacks[#callbacks + 1] = callback
-    end
-
+  test.it("resolves queued inline approvals against their original requests", function()
     local agent = Codex()
     local resolved = {}
     local view = PromptView({
@@ -3569,11 +3542,17 @@ test.describe("assistant prompt view", function()
     })
 
     view:handle_approval_request({ id = "first", title = "First", body = "Approve first?" })
+    local first_submit = view.request_panel.options.submit
+    local first_choice = view.request_panel.choices[1]
     view:handle_approval_request({ id = "second", title = "Second", body = "Approve second?" })
-    callbacks[1](nil, 1)
-    callbacks[2](nil, 2)
-
-    MessageBox.warning = old_warning
+    test.equal(#resolved, 0)
+    test.equal(view.interaction_current.request.id, "first")
+    test.ok(view.request_panel:submit())
+    test.equal(view.interaction_current.request.id, "second")
+    first_submit("Allow", first_choice)
+    test.equal(#resolved, 1)
+    view.request_panel:select(2)
+    test.ok(view.request_panel:submit())
 
     test.equal(#resolved, 2)
     test.equal(resolved[1].id, "first")
@@ -3582,10 +3561,10 @@ test.describe("assistant prompt view", function()
     test.equal(resolved[2].decision, "decline")
   end)
 
-  test.it("answers assistant tool calls through command view suggestions", function()
-    local old_enter = core.command_view.enter
+  test.it("answers assistant tool calls through inline request choices", function()
+    local old_enter = RequestPanel.enter
     local entered_label
-    core.command_view.enter = function(_, label, options)
+    RequestPanel.enter = function(_, label, options)
       entered_label = label
       local suggestions = options.suggest("")
       options.submit("Allow", suggestions[1])
@@ -3615,7 +3594,7 @@ test.describe("assistant prompt view", function()
       body = "Tool: read\nArguments:\n{}"
     })
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
 
     test.equal(entered_label, "Approve tool")
     test.equal(resolved.agent, agent)
@@ -3623,9 +3602,9 @@ test.describe("assistant prompt view", function()
     test.equal(resolved.decision, "allow")
   end)
 
-  test.it("keeps tool call pending when approval command view is cancelled", function()
-    local old_enter = core.command_view.enter
-    core.command_view.enter = function(_, _, options)
+  test.it("keeps tool call pending when inline approval is dismissed", function()
+    local old_enter = RequestPanel.enter
+    RequestPanel.enter = function(_, _, options)
       options.cancel(true)
     end
 
@@ -3648,22 +3627,12 @@ test.describe("assistant prompt view", function()
 
     view:handle_tool_call_request(request)
 
-    core.command_view.enter = old_enter
+    RequestPanel.enter = old_enter
     test.equal(resolved, false)
     test.equal(view.pending_tool_call_request, request)
   end)
 
   test.it("reopens pending tool requests", function()
-    local old_enter = core.command_view.enter
-    local enters = 0
-    core.command_view.enter = function(_, _, options)
-      enters = enters + 1
-      if enters == 2 then
-        local suggestions = options.suggest("")
-        options.submit("Allow", suggestions[1])
-      end
-    end
-
     local agent = Ollama()
     local resolved
     local view = PromptView({
@@ -3686,10 +3655,11 @@ test.describe("assistant prompt view", function()
     }
 
     view:handle_tool_call_request(request)
+    view.request_panel:dismiss()
     view:respond_to_pending_request()
-
-    core.command_view.enter = old_enter
-    test.equal(enters, 2)
+    test.equal(view.request_panel:is_visible(), true)
+    test.equal(resolved, nil)
+    test.ok(view.request_panel:submit())
     test.equal(resolved.request, request)
     test.equal(resolved.decision, "allow")
     test.equal(view.pending_tool_call_request, nil)

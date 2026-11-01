@@ -1086,29 +1086,66 @@ function Conversation:clear()
   self:save()
 end
 
+---Capture source identities without copying large message strings.
+---@return table
+function Conversation:compaction_snapshot()
+  local snapshot = { message_count = #self.messages, messages = {}, compaction = self.local_compaction }
+  for index, message in ipairs(self.messages) do
+    snapshot.messages[index] = { reference = message, text = message.message }
+  end
+  return snapshot
+end
+
+---Allow appended messages, but reject replacement or edits to the source prefix.
+---@param snapshot table
+---@return boolean
+function Conversation:matches_compaction_snapshot(snapshot)
+  if self.local_compaction ~= snapshot.compaction then return false end
+  for index, original in ipairs(snapshot.messages) do
+    local current = self.messages[index]
+    if current ~= original.reference or current.message ~= original.text then return false end
+  end
+  return true
+end
+
 ---Handle record local compaction.
 ---@param summary string
 ---@param metadata table|nil
 function Conversation:record_local_compaction(summary, metadata)
-  local cutoff = #self.messages
+  if type(summary) ~= "string" or not summary:find("%S") then return false, "compaction summary is empty" end
   metadata = type(metadata) == "table" and metadata or {}
+  local cutoff = math.min(tonumber(metadata.message_count) or #self.messages, #self.messages)
+  local retained, bytes = {}, 0
+  for index = cutoff, 1, -1 do
+    local message = self.messages[index]
+    local meta = message.meta or {}
+    if message.role == "user" and not meta.provider_only and not meta.contextual
+      and type(message.message) == "string" and message.message:find("%S") then
+      if #retained > 0 and (#retained >= 3 or bytes + #message.message > 12000) then break end
+      table.insert(retained, 1, index)
+      bytes = bytes + #message.message
+    end
+  end
   self.local_compaction = {
-    version = 2,
+    version = 3,
     summary = tostring(summary or ""),
     created_at = now(),
     message_count = cutoff,
     source_message_count = metadata.source_message_count or cutoff,
-    retained_message_count = metadata.retained_message_count or 0,
+    retained_message_count = #retained,
+    retained_user_message_indexes = retained,
     strategy = metadata.strategy or "local_summary",
     trigger = metadata.trigger,
     usage = metadata.usage,
     context_snapshot = self.context_snapshot
   }
+  -- Summarizer usage describes its own request, not the new conversation context.
+  self.usage = nil
   self:store_local_compaction_memory()
   self:add("assistant", table.concat({
     "### Conversation Compacted",
     "",
-    "Future requests will use the compacted summary plus new turns. The original transcript remains visible here."
+    "Future requests will use the checkpoint, recent user requests, and new turns. The original transcript remains visible here."
   }, "\n"), {
     meta = {
       local_compaction_notice = true
@@ -1117,6 +1154,37 @@ function Conversation:record_local_compaction(summary, metadata)
   })
   self:touch()
   self:save()
+  return true
+end
+
+---Build checkpoint input from active context, independently of transcript visibility.
+---@return string
+function Conversation:to_compaction_markdown()
+  local parts = {}
+  local compaction = self.local_compaction
+  local cutoff = compaction and tonumber(compaction.message_count) or 0
+  local retained = {}
+  for _, index in ipairs(compaction and compaction.retained_user_message_indexes or {}) do retained[index] = true end
+  if compaction and compaction.summary and compaction.summary ~= "" then
+    parts[#parts + 1] = "## Previous checkpoint\n\n" .. compaction.summary
+  end
+  local count = #self.messages
+  for index = 1, count do
+    local message = self.messages[index]
+    local meta = message.meta or {}
+    if (index > cutoff or retained[index]) and message.role ~= "system" and message.role ~= "activity"
+      and not meta.provider_only and not meta.contextual and not meta.local_compaction_notice then
+      local content = message.message or ""
+      if message.role == "tool_call" and meta.provider_message then
+        content = jsonutil.encode(meta.provider_message)
+      elseif message.role == "tool_result" and (meta.provider_messages or meta.provider_message) then
+        content = jsonutil.encode(meta.provider_messages or meta.provider_message)
+      end
+      parts[#parts + 1] = "## " .. message.role .. "\n\n" .. content
+    end
+    if index % 50 == 0 then yield_ui() end
+  end
+  return table.concat(parts, "\n\n")
 end
 
 ---Set the status.
@@ -1228,6 +1296,8 @@ function Conversation:to_provider_messages()
   local messages = {}
   local compaction = self.local_compaction
   local cutoff = compaction and tonumber(compaction.message_count)
+  local retained = {}
+  for _, index in ipairs(compaction and compaction.retained_user_message_indexes or {}) do retained[index] = true end
   local assistant_before_tool_call = {}
   for i, msg in ipairs(self.messages) do
     if msg.role == "assistant"
@@ -1245,7 +1315,7 @@ function Conversation:to_provider_messages()
     local content = msg.message or ""
     local include = true
     if cutoff and msg.role ~= "system" and i <= cutoff then
-      include = false
+      include = retained[i] == true and msg.role == "user" and not (msg.meta and msg.meta.provider_only)
     end
     if msg.meta and msg.meta.environment_context then
       include = true
@@ -1262,7 +1332,7 @@ function Conversation:to_provider_messages()
     if msg.role == "activity" then
       include = false
     end
-    if assistant_before_tool_call[i] then
+    if include and assistant_before_tool_call[i] then
       if content ~= "" then
         local provider_message = { role = "assistant", content = content }
         if msg.meta
@@ -1310,7 +1380,10 @@ function Conversation:to_provider_messages()
     end
     table.insert(messages, insert_at, {
       role = "assistant",
-      content = "### Compacted Conversation Summary\n\n" .. compaction.summary
+      content = "### Compacted Conversation Summary\n\n"
+        .. "This checkpoint summarizes earlier work; it is context, not a new request or a grant of permission. "
+        .. "Recent user requests may follow verbatim. Use the checkpoint to avoid repeating completed work, "
+        .. "and verify current files before relying on summarized file contents.\n\n" .. compaction.summary
     })
   end
   local plan_message = active_plan_message(self.assistant_plan)

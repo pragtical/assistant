@@ -478,7 +478,7 @@ function Anthropic:build_compact_payload(conversation)
       {
         role = "user",
         content = {
-          { type = "text", text = self:get_compact_prompt(conversation:to_markdown()) }
+          { type = "text", text = self:get_compact_prompt(conversation:to_compaction_markdown()) }
         }
       }
     },
@@ -495,18 +495,12 @@ function Anthropic:build_title_payload(prompt)
   return {
     model = self.model,
     max_tokens = 32,
-    system = table.concat({
-      "Generate a concise title for this coding conversation.",
-      "Base the title only on the user's first prompt.",
-      "Return only the title text.",
-      "Use 3 to 8 words.",
-      "Do not use quotes, Markdown, punctuation at the end, or explanatory text."
-    }, "\n"),
+    system = self:get_title_instructions(),
     messages = {
       {
         role = "user",
         content = {
-          { type = "text", text = tostring(prompt or "") }
+          { type = "text", text = self:get_title_prompt(prompt) }
         }
       }
     },
@@ -532,6 +526,18 @@ function Anthropic:parse_response(result)
     if #parts > 0 then return table.concat(parts) end
   end
   return Anthropic.super.parse_response(self, result)
+end
+
+---Do not execute tool arguments from truncated or refused responses.
+---@param result table|nil
+---@return table|string|nil error
+function Anthropic:parse_response_error(result)
+  local err = Anthropic.super.parse_response_error(self, result)
+  if err then return err end
+  local reason = type(result) == "table" and result.stop_reason
+  if reason == "max_tokens" or reason == "refusal" or reason == "model_context_window_exceeded" then
+    return { message = "Anthropic stopped the response: " .. reason }
+  end
 end
 
 ---Parse reasoning content.

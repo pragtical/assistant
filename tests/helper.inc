@@ -93,6 +93,14 @@ package.preload["plugins.assistant.ui.modeldialog"] = function()
   return dofile("ui/modeldialog.lua")
 end
 
+package.preload["plugins.assistant.ui.requestpanel"] = function()
+  return dofile("ui/requestpanel.lua")
+end
+
+package.preload["plugins.assistant.ui.promptqueue"] = function()
+  return dofile("ui/promptqueue.lua")
+end
+
 package.preload["plugins.assistant.tools"] = function()
   return dofile("tools.lua")
 end

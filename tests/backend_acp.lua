@@ -548,6 +548,57 @@ test.describe("assistant ACP backend", function()
     test.equal(md:find("Run `copilot login`.", 1, true) ~= nil, true)
   end)
 
+  test.it("loads a persisted ACP session and ignores replayed history", function()
+    local proc = fake_proc({
+      '{"id":1,"result":{"agentCapabilities":{"loadSession":true}}}\n',
+      '{"method":"session/update","params":{"sessionId":"saved-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old answer"}}}}\n',
+      '{"id":2,"result":{}}\n',
+      '{"method":"session/update","params":{"sessionId":"saved-session","update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"reasoning","type":"select","category":"thought_level","options":[{"value":"high","name":"High"}]}]}}}\n',
+      '{"method":"session/update","params":{"sessionId":"saved-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"new answer"}}}}\n',
+      '{"id":3,"result":{"stopReason":"end_turn"}}\n'
+    })
+    install_process(proc)
+    local agent, backend = Copilot(), AcpBackend()
+    agent.reasoning_effort = "none"
+    local conversation = Conversation(agent, "project")
+    conversation.acp_session_id = "saved-session"
+    conversation:add("user", "continue", { autosave = false })
+    local response
+    backend:send(agent, conversation, function(ok, _, text, meta)
+      if ok and meta and meta.done then response = text end
+    end)
+    coroutine.yield(0.4)
+    test.equal(response, "new answer")
+    test.not_nil(agent.acp_reasoning_options)
+    test.not_nil(agent.acp_reasoning_options.high)
+    local writes = table.concat(proc.writes)
+    test.ok(writes:find('"method":"session/load"', 1, true))
+    test.equal(writes:find('"method":"session/new"', 1, true), nil)
+    backend:close()
+  end)
+
+  test.it("initializes again when replacing a stopped transport", function()
+    local proc = fake_proc({
+      '{"id":1,"result":{"agentCapabilities":{}}}\n',
+      '{"id":2,"result":{"sessionId":"new-session"}}\n',
+      '{"method":"session/update","params":{"sessionId":"new-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ready"}}}}\n',
+      '{"id":3,"result":{"stopReason":"end_turn"}}\n'
+    })
+    install_process(proc)
+    local agent, backend = Copilot(), AcpBackend()
+    backend.transport = { is_running = function() return false end }
+    backend.initialized = true
+    backend.server_capabilities = { loadSession = true }
+    local response
+    backend:send(agent, Conversation(agent, "project"), function(ok, _, text, meta)
+      if ok and meta and meta.done then response = text end
+    end)
+    coroutine.yield(0.4)
+    test.equal(response, "ready")
+    test.ok(table.concat(proc.writes):find('"method":"initialize"', 1, true))
+    backend:close()
+  end)
+
   test.it("creates a fresh ACP session when a persisted session is missing after restart", function()
     local proc = fake_proc({
       '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}\n',

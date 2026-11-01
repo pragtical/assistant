@@ -2,6 +2,13 @@
 
 Guidance for coding agents working on the Pragtical Assistant plugin.
 
+## Local Knowledge
+
+Read `LOCAL_AGENT.md` when present for machine-specific setup, local testing
+permissions, and observations. This file and the `local-tests/` directory are
+local working material: do not stage or commit them. Keep them excluded through
+`.git/info/exclude` rather than adding machine-specific notes to tracked files.
+
 ## Project Overview
 
 This repository contains a Pragtical plugin for AI-assisted coding
@@ -129,7 +136,8 @@ Registered assistant tools currently include:
   `interrupt_exec`, `close_exec`
 - Web: `web_fetch`, `web_search`, `web_find`
 - Git: `git_status`, `git_diff`
-- Interaction: `tool_catalog`, `time`, `update_plan`, `request_user_input`
+- Interaction: `conversation_history`, `tool_catalog`, `time`, `update_plan`,
+  `request_user_input`
 
 Do not reintroduce legacy tool aliases such as `read_file`, `read_file_range`,
 `write_file_contents`, `run_terminal_command`, `list_files`, or `time_now`.

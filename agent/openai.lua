@@ -109,7 +109,7 @@ function OpenAI:build_compact_payload(conversation)
     input = {
       {
         role = "user",
-        content = self:get_compact_prompt(conversation:to_markdown())
+        content = self:get_compact_prompt(conversation:to_compaction_markdown())
       }
     },
     instructions = "You summarize coding assistant conversations so future turns can continue with enough context.",
@@ -132,16 +132,10 @@ function OpenAI:build_title_payload(prompt)
     input = {
       {
         role = "user",
-        content = tostring(prompt or "")
+        content = self:get_title_prompt(prompt)
       }
     },
-    instructions = table.concat({
-      "Generate a concise title for this coding conversation.",
-      "Base the title only on the user's first prompt.",
-      "Return only the title text.",
-      "Use 3 to 8 words.",
-      "Do not use quotes, Markdown, punctuation at the end, or explanatory text."
-    }, "\n"),
+    instructions = self:get_title_instructions(),
     stream = false,
     temperature = 0.1,
     top_p = self.options.top_p_sampling,
@@ -291,16 +285,34 @@ function OpenAI:parse_stream_event(data)
   if decoded.type == "response.output_text.delta" then
     return decoded.delta, false, usage
   end
-  if decoded.type == "response.completed" then
-    return nil, true, self:parse_usage(decoded.response) or usage
-  end
-  if decoded.type == "response.failed" then
-    return nil, true, usage
+  if decoded.type == "response.completed"
+    or decoded.type == "response.failed"
+    or decoded.type == "response.incomplete"
+  then
+    local response = decoded.response or {}
+    local err = self:parse_response_error(response)
+    if decoded.type ~= "response.completed" and not err then
+      err = { message = "OpenAI response did not complete" }
+    end
+    return nil, true, self:parse_usage(response) or usage, err
   end
   if type(decoded.type) == "string" and decoded.type:match("^response%.") then
     return nil, false, usage
   end
   return OpenAI.super.parse_stream_event(self, data)
+end
+
+---Return provider failures, including successful HTTP responses with failed output.
+---@param result table|nil
+---@return table|string|nil error
+function OpenAI:parse_response_error(result)
+  if type(result) ~= "table" then return nil end
+  local err = OpenAI.super.parse_response_error(self, result)
+  if err then return err end
+  if result.status == "failed" or result.status == "incomplete" then
+    local reason = result.incomplete_details and result.incomplete_details.reason
+    return { message = "OpenAI response " .. result.status .. (reason and (": " .. reason) or "") }
+  end
 end
 
 ---Parse stream tool call deltas.
@@ -316,7 +328,7 @@ function OpenAI:parse_stream_tool_call_deltas(data)
   local decoded = json.decode(data)
   if type(decoded) ~= "table" then return {}, false end
 
-  if decoded.type == "response.output_item.added" then
+  if decoded.type == "response.output_item.added" or decoded.type == "response.output_item.done" then
     local item = decoded.item
     if type(item) == "table" and item.type == "function_call" and item.name then
       return {
@@ -328,7 +340,8 @@ function OpenAI:parse_stream_tool_call_deltas(data)
           type = "function_call",
           format = "responses",
           name = item.name,
-          arguments = item.arguments
+          arguments = decoded.type == "response.output_item.added" and item.arguments or nil,
+          final_arguments = decoded.type == "response.output_item.done" and item.arguments or nil
         }
       }, false
     end

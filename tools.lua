@@ -5,6 +5,7 @@ local process = require "plugins.assistant.tool.process"
 local git = require "plugins.assistant.tool.git"
 local misc = require "plugins.assistant.tool.misc"
 local memory = require "plugins.assistant.tool.memory"
+local history = require "plugins.assistant.tool.history"
 local Tool = require "plugins.assistant.tool"
 
 ---Facade and registry for assistant tools.
@@ -22,7 +23,8 @@ local modules = {
   applypatch,
   process,
   git,
-  memory
+  memory,
+  history
 }
 if has_net then
   table.insert(modules, 5, web)
@@ -59,6 +61,7 @@ tools.git_diff = git.git_diff
 tools.search_memory = memory.search_memory
 tools.remember = memory.remember
 tools.forget = memory.forget
+tools.conversation_history = history.conversation_history
 
 tools.time = misc.time
 tools.tool_catalog = misc.tool_catalog

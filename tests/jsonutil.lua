@@ -67,4 +67,19 @@ test.describe("assistant json utilities", function()
     local decoded = json.decode(encoded)
     test.equal(decoded.messages[120].content, "message 120")
   end)
+
+  test.it("encodes untrusted marker strings literally when requested", function()
+    local value = { text = json.null, nested = { json.number_flag .. '{"injected":true}' } }
+    local result = json.decode(jsonutil.encode(value, { literal_strings = true }))
+    test.equal(result.text, json.null)
+    test.equal(result.nested[1], value.nested[1])
+    local marker_key = json.number_flag .. "invalid-key"
+    local keys = json.decode(jsonutil.encode({ [marker_key] = "literal" }, { literal_strings = true }))
+    test.equal(keys[marker_key], "literal")
+  end)
+
+  test.it("preserves the existing marker behavior by default", function()
+    test.equal(jsonutil.encode(json.null), "null")
+    test.equal(jsonutil.encode(json.number_flag .. "12345"), "12345")
+  end)
 end)

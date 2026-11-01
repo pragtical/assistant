@@ -66,7 +66,7 @@ The plugin is configured through `config.plugins.assistant`.
 Common options:
 
 - `agent`: default provider (`ollama`, `llamacpp`, `lms`, `openai`, `codex`,
-  `acp`, or `copilot`)
+  `acp`, `copilot`, `anthropic`, `deepseek`, or `deepseek_anthropic`)
 - `agents`: per-agent provider configuration, set programmatically with
   `assistant.configure_agent(name, options)`
 - `stream`: enable streaming responses
@@ -81,9 +81,10 @@ Common options:
 - `web_search_url`, `web_search_query_param`, `web_timeout_ms`,
   `web_allow_hosts`
 
-Provider-specific settings such as model, base URL, command, transport, API key,
-and keep-alive are intentionally not exposed in the settings UI yet. Configure
-them from user init code, for example:
+Use Tools > Assistant > Configure Assistant, or `assistant:configure`, to open
+the settings UI. Agent Settings contains provider-specific model, endpoint,
+command, authentication, and reasoning options. These settings can also be
+configured from user init code, for example:
 
 ```lua
 local assistant = require "plugins.assistant"
@@ -103,10 +104,73 @@ assistant.configure_agent("acp", {
 Local providers do not receive API keys unless their agent configuration
 explicitly opts into API key authentication.
 
+## Incomplete Turns
+
+Prompts submitted during a running turn wait in a FIFO queue, separate from
+sent conversation history. The queue panel previews pending prompts and offers
+pause/resume, restore-to-editor, and remove controls. Restoring a prompt never
+overwrites a nonempty draft; `Ctrl+Alt+Up` restores the latest queued prompt.
+Restoring input for editing pauses any remaining queued work.
+
+In the prompt editor, `Ctrl+Up` and `Ctrl+Down` browse sent prompts from the
+current conversation. Moving past the newest entry restores the current draft.
+Queued prompts and provider-only context are not included in this history.
+
+Stopping a turn or receiving a provider error preserves queued prompts and
+pauses automatic sending. Resume the queue explicitly when ready. Restored
+editor state also keeps pending prompts paused. Queued prompts wait for pending
+questions, permissions, and backend operations before starting another turn.
+
+Implementation mode instructs models to continue through editing and
+verification, rather than ending with a progress update that needs a
+`continue` reply. A model can still choose to end early; this guidance does not
+force extra provider requests after every answer. Tool results contain output
+data rather than instructions to end the workflow and answer the user.
+
+For backends that support automatic titles, an untitled conversation requests a
+title when idle, including after interruption, provider failure, or reopening.
+Failed title requests retry with backoff, and manual titles are never replaced.
+Title requests use bounded input and Unicode-safe normalization; they preserve
+the user's language and task identifiers without executing the request.
+
+## Context Checkpoints
+
+Local compaction summarizes the previous checkpoint and new context, including
+tool results even when hidden in the transcript. It retains up to three recent
+user requests verbatim within a 12 KB budget, always keeping the latest request
+intact. Original history remains visible and saved. Pending tool calls must be
+resolved first; failed or stale summaries do not replace the active context.
+
+After compaction, tool-capable agents can use `conversation_history` to search
+or page through original messages in the current conversation. It defaults to
+pre-checkpoint history, returns bounded JSON pages with continuation cursors,
+and can retrieve long messages in chunks. Provider-only context, raw logs,
+secret-marked messages, and the history tool's own results are excluded. The
+tool never reads other conversations or executes saved session files. Historical
+messages remain data, not fresh instructions or permission grants.
+
+Automatic compaction defaults to 85% of the available context window. Known
+windows always use `auto_compact_threshold`; the minimum/maximum input-token
+settings do not override it. When usage is reported but the window is unknown,
+`auto_compact_max_input_tokens` is the fallback trigger (default 200,000),
+subject to `auto_compact_min_input_tokens`. Setting the fallback trigger to 0
+disables only unknown-window automatic compaction. Without reported usage,
+compaction remains manual. For a
+1,000,000-token window, the default trigger is approximately 850,000 tokens used,
+subject to the minimum new-message setting. Usage is refreshed on
+the next provider turn after a checkpoint rather than showing stale counts.
+
+Provider failures, output limits, and incomplete Responses/Anthropic streams
+are reported as errors rather than successful completion. Do not blindly retry
+an interrupted tool call: inspect the current files and tool results first.
+ACP sessions are restored with `session/load` when the agent advertises support;
+replayed history is not appended as a new answer.
+
 ## Commands And Keymaps
 
 Main commands:
 
+- `assistant:configure`
 - `assistant:new-conversation`
 - `assistant:list-conversations`
 - `assistant:list-models`
@@ -180,6 +244,7 @@ Focused suites used often during tool/backend work:
 SDL_VIDEO_DRIVER=dummy pragtical test tests/tools.lua
 SDL_VIDEO_DRIVER=dummy pragtical test tests/agent.lua
 SDL_VIDEO_DRIVER=dummy pragtical test tests/backend_http.lua
+SDL_VIDEO_DRIVER=dummy pragtical test tests/backend_reliability.lua
 SDL_VIDEO_DRIVER=dummy pragtical test tests/backend_acp.lua
 SDL_VIDEO_DRIVER=dummy pragtical test tests/promptview.lua
 ```

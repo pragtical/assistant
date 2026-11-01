@@ -15,10 +15,13 @@ local DocView = require "core.docview"
 local View = require "core.view"
 local MarkdownView = require "core.markdownview"
 local Conversation = require "plugins.assistant.conversation"
+local Backend = require "plugins.assistant.backend"
 local tools = require "plugins.assistant.tools"
 local process_tools = require "plugins.assistant.tool.process"
 local agent_config = require "plugins.assistant.agent_config"
 local ModelDialog = require "plugins.assistant.ui.modeldialog"
+local RequestPanel = require "plugins.assistant.ui.requestpanel"
+local PromptQueue = require "plugins.assistant.ui.promptqueue"
 local Ollama = require "plugins.assistant.agent.ollama"
 local HttpBackend = rawget(_G, "net") and require "plugins.assistant.backend.http" or nil
 
@@ -479,8 +482,11 @@ function PromptView:new(options)
   self.pending_approval_request = nil
   self.pending_tool_call_request = nil
   self.pending_implement_plan_request = nil
+  self.interaction_queue = {}
   self.submit_generation = 0
   self.prompt_queue = {}
+  self.prompt_queue_revision = 0
+  self.prompt_queue_paused = false
   self.active_prompt_turn = false
   self.streaming_activity_partial_message = nil
   self.streaming_activity_base_markdown = nil
@@ -512,6 +518,8 @@ function PromptView:new(options)
   self.clear_button = Button(self)
   configure_icon_button(self.clear_button, "C")
   self.line = Line(self, 2, style.padding.x)
+  self.request_panel = RequestPanel(self)
+  self.queue_panel = PromptQueue(self)
 
   self.transcript = MarkdownView({
     text = self.transcript_markdown_text,
@@ -636,6 +644,81 @@ function PromptView:new(options)
   self:refresh_collaboration_modes()
 end
 
+local interaction_fields = {
+  question = "pending_user_input_request", approval = "pending_approval_request",
+  tool = "pending_tool_call_request", plan = "pending_implement_plan_request"
+}
+
+---Show the next queued request without resolving anything automatically.
+function PromptView:activate_interaction()
+  if self.interaction_current or #self.interaction_queue == 0 then return end
+  local entry = table.remove(self.interaction_queue, 1)
+  self.interaction_current = entry
+  self[interaction_fields[entry.kind]] = entry.request
+  self.request_panel:enter(entry.title, entry.options)
+  self:refresh_controls()
+end
+
+---Present questions and approvals in the conversation instead of CommandView.
+---@param kind string
+---@param request table
+---@param title string
+---@param options table
+function PromptView:enter_interaction(kind, request, title, options)
+  local current = self.interaction_current
+  local entry = current and current.request == request and current or nil
+  if not entry then
+    for _, queued in ipairs(self.interaction_queue) do
+      if queued.request == request then entry = queued; break end
+    end
+  end
+  local fresh = not entry
+  entry = entry or { kind = kind, request = request, revision = 0 }
+  entry.revision = entry.revision + 1
+  entry.title = title
+  local revision, callback = entry.revision, options.submit
+  local spec = {}
+  for key, value in pairs(options) do spec[key] = value end
+  spec.body = options.body or request.body or ""
+  spec.submit = function(text, choice)
+    if self.interaction_current ~= entry or entry.revision ~= revision then return end
+    self.request_panel:hide()
+    core.set_active_view(self.prompt)
+    callback(text, choice)
+    if self.interaction_current == entry and entry.revision == revision then
+      self.interaction_current = nil
+      self.request_panel:clear()
+      self:activate_interaction()
+    end
+    self:refresh_controls()
+  end
+  entry.options = spec
+  if entry == current then
+    self[interaction_fields[kind]] = request
+    self.request_panel:enter(title, spec)
+  elseif fresh then
+    table.insert(self.interaction_queue, entry)
+    if current then self[interaction_fields[current.kind]] = current.request end
+    self:activate_interaction()
+  end
+end
+
+---Remove an interaction resolved by the provider or cancelled by the user.
+---@param id string|nil Nil removes every pending interaction
+function PromptView:clear_interactions(id)
+  local function matches(entry)
+    return not id or tostring(entry.request.id) == tostring(id)
+  end
+  for index = #self.interaction_queue, 1, -1 do
+    if matches(self.interaction_queue[index]) then table.remove(self.interaction_queue, index) end
+  end
+  if self.interaction_current and matches(self.interaction_current) then
+    self.interaction_current = nil
+    self.request_panel:clear()
+    self:activate_interaction()
+  end
+end
+
 ---Return the name.
 ---@return string
 function PromptView:get_name()
@@ -661,7 +744,9 @@ function PromptView:get_state()
   self.conversation:save()
   return {
     id = self.conversation.id,
-    project_dir = self.conversation.project_dir
+    project_dir = self.conversation.project_dir,
+    prompt_queue = { table.unpack(self.prompt_queue) },
+    prompt_draft = get_text(self.prompt_doc)
   }
 end
 
@@ -676,15 +761,25 @@ function PromptView.from_state(state)
   agent.model = conversation.model or agent.model
   agent.reasoning_effort = conversation.reasoning_effort
   conversation.backend = agent.backend
-  return PromptView({
+  local view = PromptView({
     conversation = conversation,
     agent = agent,
     backend = make_backend(agent.backend)
   })
+  for _, text in ipairs(type(state.prompt_queue) == "table" and state.prompt_queue or {}) do
+    if type(text) == "string" and text:find("%S") then table.insert(view.prompt_queue, text) end
+  end
+  view.prompt_queue_paused = #view.prompt_queue > 0
+  view.prompt_queue_revision = view.prompt_queue_revision + 1
+  if type(state.prompt_draft) == "string" then set_doc_text(view.prompt_doc, state.prompt_draft) end
+  view:refresh_controls()
+  return view
 end
 
 ---Handle try close.
 function PromptView:try_close(do_close)
+  self.closed = true
+  self.submit_generation = self.submit_generation + 1
   process_tools.close_conversation_sessions(self.conversation)
   if self.backend and self.backend.close then
     self.backend:close()
@@ -1085,8 +1180,9 @@ function PromptView:refresh_controls()
   end
   local queued = #(self.prompt_queue or {})
   if queued > 0 then
-    table.insert(parts, string.format("%d queued", queued))
+    table.insert(parts, string.format("%d queued%s", queued, self.prompt_queue_paused and " (paused)" or ""))
   end
+  self.queue_panel:refresh()
   self.status:set_label(table.concat(parts, " / "))
   local activity, active = animated_status_label(status)
   self.activity:set_label(activity)
@@ -1221,6 +1317,9 @@ function PromptView:has_active_prompt_turn()
     or self.pending_approval_request ~= nil
     or self.pending_tool_call_request ~= nil
     or self.pending_implement_plan_request ~= nil
+    or self.interaction_current ~= nil
+    or #self.interaction_queue > 0
+    or (self.backend and self.backend.active == true)
     or (self.conversation
       and self.conversation.has_unresolved_tool_calls
       and self.conversation:has_unresolved_tool_calls())
@@ -1229,31 +1328,111 @@ end
 ---Handle queue prompt.
 function PromptView:queue_prompt(text)
   text = tostring(text or "")
-  if text == "" then return false end
+  if not text:find("%S") then return false end
   table.insert(self.prompt_queue, text)
-  self:refresh()
+  self.prompt_queue_revision = self.prompt_queue_revision + 1
+  self:refresh_controls()
   return true
+end
+
+---Restore queued input without discarding a draft already in the editor.
+function PromptView:edit_queued_prompt(index)
+  index = index or #self.prompt_queue
+  local text = self.prompt_queue[index]
+  if not text then return false end
+  if get_text(self.prompt_doc):find("%S") then
+    core.warn("Assistant: prompt editor is not empty; queued prompt was kept.")
+    return false
+  end
+  table.remove(self.prompt_queue, index)
+  self.prompt_queue_revision = self.prompt_queue_revision + 1
+  self.prompt_queue_paused = #self.prompt_queue > 0
+  self.prompt_history = nil
+  set_doc_text(self.prompt_doc, text)
+  core.set_active_view(self.prompt)
+  self:refresh_controls()
+  return true
+end
+
+function PromptView:remove_queued_prompt(index)
+  if not index or not self.prompt_queue[index] then return false end
+  table.remove(self.prompt_queue, index)
+  self.prompt_queue_revision = self.prompt_queue_revision + 1
+  if #self.prompt_queue == 0 then self.prompt_queue_paused = false end
+  self:refresh_controls()
+  return true
+end
+
+function PromptView:toggle_prompt_queue()
+  if #self.prompt_queue == 0 then return false end
+  self.prompt_queue_paused = not self.prompt_queue_paused
+  self:refresh_controls()
+  if not self.prompt_queue_paused then self:drain_prompt_queue() end
 end
 
 ---Handle drain prompt queue.
 function PromptView:drain_prompt_queue()
-  if self:has_active_prompt_turn() then return false end
-  local text = table.remove(self.prompt_queue, 1)
-  if not text then
-    self:refresh()
-    return false
+  if self.closed or self.prompt_queue_paused or self.prompt_queue_scheduled
+    or #self.prompt_queue == 0 or self:has_active_prompt_turn()
+  then return false end
+  self.prompt_queue_scheduled = true
+  local generation = self.submit_generation
+  -- Let terminal callbacks and transport cleanup finish before starting a turn.
+  core.add_thread(function()
+    coroutine.yield(0)
+    self.prompt_queue_scheduled = false
+    if self.closed or self.prompt_queue_paused or generation ~= self.submit_generation
+      or self:has_active_prompt_turn() then return end
+    local text = table.remove(self.prompt_queue, 1)
+    if not text then return end
+    self.prompt_queue_revision = self.prompt_queue_revision + 1
+    self:dispatch_prompt_turn(text)
+  end)
+  return true
+end
+
+---Browse sent prompts while preserving the draft and edits to recalled input.
+---@param direction integer Negative for older, positive for newer
+---@return boolean changed
+function PromptView:navigate_prompt_history(direction)
+  local history = self.prompt_history
+  if not history then
+    if direction > 0 then return false end
+    local entries = {}
+    for _, message in ipairs(self.conversation.messages or {}) do
+      local meta = message.meta or {}
+      if message.role == "user" and not meta.provider_only and not meta.contextual
+        and type(message.message) == "string" and message.message:find("%S") then
+        entries[#entries + 1] = message.message
+      end
+    end
+    if #entries == 0 then return false end
+    history = { entries = entries, index = #entries + 1,
+      draft = self.prompt_doc:get_text(1, 1, math.huge, math.huge) }
+    self.prompt_history = history
   end
-  self:dispatch_prompt_turn(text)
+  if history.index <= #history.entries then
+    history.entries[history.index] = self.prompt_doc:get_text(1, 1, math.huge, math.huge)
+  end
+  history.index = math.max(1, math.min(#history.entries + 1, history.index + direction))
+  if history.index > #history.entries then
+    set_doc_text(self.prompt_doc, history.draft)
+    self.prompt_history = nil
+  else
+    set_doc_text(self.prompt_doc, history.entries[history.index])
+  end
   return true
 end
 
 ---Submit the current selection or prompt.
 function PromptView:submit()
   local text = get_text(self.prompt_doc)
-  if text == "" then return end
+  if not text:find("%S") then return end
+  self.prompt_history = nil
   set_doc_text(self.prompt_doc, "")
-  if self:has_active_prompt_turn() then
+  if self:has_active_prompt_turn() or #self.prompt_queue > 0 then
     self:queue_prompt(text)
+    self:drain_prompt_queue()
     return
   end
   self:dispatch_prompt_turn(text)
@@ -1268,20 +1447,12 @@ function PromptView:dispatch_prompt_turn(text)
   local generation = self.submit_generation
   self.active_prompt_turn = true
   self.streaming_transcript_manual_scroll = nil
-  local first_user_prompt = true
-  for _, message in ipairs(self.conversation.messages or {}) do
-    if message.role == "user" and not (message.meta and message.meta.provider_only) then
-      first_user_prompt = false
-      break
-    end
-  end
   self.conversation:add("user", text)
   self:refresh()
   if self.transcript then
     self.streaming_transcript_follow_bottom = true
     self:scroll_streaming_transcript_to_bottom_when_ready()
   end
-  local title_prompt_after_first_response = first_user_prompt and text or nil
 
   ---Handle should auto compact.
   local function should_auto_compact()
@@ -1297,16 +1468,22 @@ function PromptView:dispatch_prompt_turn(text)
     local usage = self.conversation and self.conversation.usage or nil
     local total = tonumber(usage and usage.total_tokens)
     if not total then return false end
-    local min_input = tonumber(conf.auto_compact_min_input_tokens) or 0
-    if min_input > 0 and total < min_input then return false end
-    local context = tonumber(usage and (usage.context or usage.model_context_window))
-      or tonumber(self.conversation and self.conversation.options and self.conversation.options.context)
-      or tonumber(self.agent and self.agent.model_metadata and self.agent.model_metadata.context_window)
+    local function positive(value)
+      local number = tonumber(value)
+      return number and number > 0 and number or nil
+    end
+    local context = positive(usage and usage.context)
+      or positive(usage and usage.model_context_window)
+      or positive(self.conversation.options and self.conversation.options.context)
+      or positive(self.agent.model_metadata and self.agent.model_metadata.context_window)
     local threshold = tonumber(conf.auto_compact_threshold) or 0.85
-    local threshold_triggered = context and context > 0 and total / context >= threshold
-    local max_input = tonumber(conf.auto_compact_max_input_tokens) or 0
-    local max_triggered = max_input > 0 and total >= max_input
-    if not (threshold_triggered or max_triggered) then return false end
+    if context then
+      if total / context < threshold then return false end
+    else
+      local min_input = tonumber(conf.auto_compact_min_input_tokens) or 0
+      local max_input = tonumber(conf.auto_compact_max_input_tokens) or 200000
+      if max_input <= 0 or total < max_input or total < min_input then return false end
+    end
     local min_new = tonumber(conf.auto_compact_min_new_messages) or 4
     local compacted_at = tonumber(self.conversation.local_compaction and self.conversation.local_compaction.message_count) or 0
     return #self.conversation.messages - compacted_at >= min_new
@@ -1465,6 +1642,7 @@ function PromptView:dispatch_prompt_turn(text)
       then
         self.pending_tool_call_request = nil
       end
+      self:clear_interactions(request_id)
       self:refresh()
       return
     end
@@ -1492,10 +1670,7 @@ function PromptView:dispatch_prompt_turn(text)
       if meta and meta.done and (response == nil or response == "") and not self.pending_assistant then
         self.conversation:save()
         self.active_prompt_turn = false
-        if title_prompt_after_first_response then
-          self:generate_conversation_title_from_first_prompt(title_prompt_after_first_response, true)
-          title_prompt_after_first_response = nil
-        end
+        self:ensure_conversation_title()
         self:refresh()
         self:drain_prompt_queue()
         return
@@ -1535,15 +1710,13 @@ function PromptView:dispatch_prompt_turn(text)
         self.pending_assistant_stream_id = nil
         self.conversation:save()
         self.active_prompt_turn = false
-        if title_prompt_after_first_response then
-          self:generate_conversation_title_from_first_prompt(title_prompt_after_first_response, true)
-          title_prompt_after_first_response = nil
-        end
+        self:ensure_conversation_title()
       elseif self:update_streaming_transcript() then
         return
       end
     else
       if err == "request cancelled" then
+        self.prompt_queue_paused = #self.prompt_queue > 0
         if self.pending_assistant and self.pending_assistant.message == "" then
           self.conversation:remove(self.pending_assistant)
         end
@@ -1570,6 +1743,7 @@ function PromptView:dispatch_prompt_turn(text)
         self.conversation:remove(self.pending_assistant)
       end
       self.conversation:add("error", err or "request failed")
+      self.prompt_queue_paused = #self.prompt_queue > 0
       self.pending_assistant = nil
       self.pending_assistant_stream_kind = nil
       self.pending_assistant_stream_id = nil
@@ -1692,7 +1866,7 @@ function PromptView:handle_implement_plan_request(request)
     }
   }
 
-  core.command_view:enter("Plan action", {
+  self:enter_interaction("plan", request, "Plan action", {
     show_suggestions = true,
     typeahead = true,
     suggest = function()
@@ -1735,27 +1909,48 @@ function PromptView:handle_implement_plan_request(request)
   })
 end
 
----Handle generate conversation title from first prompt.
-function PromptView:generate_conversation_title_from_first_prompt(prompt, first_user_prompt)
+---Generate a missing title once the conversation is idle, including resumed turns.
+---@return boolean requested
+function PromptView:ensure_conversation_title()
   local conf = config.plugins.assistant or {}
-  if conf.generate_conversation_titles == false then return end
-  if not first_user_prompt then return end
-  if not (self.backend and self.backend.generate_conversation_title) then return end
-  if not (self.conversation and self.conversation.title == "Assistant Session") then return end
-
+  if self.closed or conf.generate_conversation_titles == false or self.title_request_pending
+    or not (self.conversation and self.conversation.title == "Assistant Session")
+    or (self.title_retry_at and system.get_time() < self.title_retry_at)
+    or not (self.backend and self.backend.generate_conversation_title)
+    or self.backend.generate_conversation_title == Backend.generate_conversation_title
+    or self:has_active_prompt_turn() then return false end
+  local prompt
+  for _, message in ipairs(self.conversation.messages or {}) do
+    local meta = message.meta or {}
+    if message.role == "user" and not meta.provider_only and not meta.contextual
+      and type(message.message) == "string" and message.message:find("%S") then
+      prompt = message.message
+      break
+    end
+  end
+  if not prompt then return false end
   local conversation = self.conversation
+  local request = {}
+  self.title_request_pending = request
   self.backend:generate_conversation_title(self.agent, conversation, prompt, function(ok, err, title)
-    if self.conversation ~= conversation then return end
-    if not ok then
+    if self.title_request_pending ~= request then return end
+    self.title_request_pending = nil
+    if self.closed or self.conversation ~= conversation or conversation.title ~= "Assistant Session" then return end
+    title = type(title) == "string" and title:match("^%s*(.-)%s*$") or ""
+    if not ok or title == "" or title == "Assistant Session" then
+      self.title_failures = (self.title_failures or 0) + 1
+      local delay = math.min(300, 30 * 2 ^ math.min(4, self.title_failures - 1))
+      self.title_retry_at = system.get_time() + delay
+      if core.request_update then core.request_update(delay) end
       if conf.debug then
         core.error("Assistant: could not generate conversation title: %s", err or "unknown error")
       end
       return
     end
-    if conversation.title == "Assistant Session" then
-      self:rename_conversation(title)
-    end
+    self.title_retry_at, self.title_failures = nil, nil
+    self:rename_conversation(title)
   end)
+  return true
 end
 
 ---Handle suggestion matches text.
@@ -1865,7 +2060,10 @@ function PromptView:handle_user_input_request(request)
         info = option.description
       })
     end
-    core.command_view:enter("Answer", {
+    self:enter_interaction("question", request, "Answer", {
+      body = question.question or question.header or "",
+      allow_text = question.allow_other == true or #suggestions == 0,
+      secret = question.is_secret == true,
       show_suggestions = #suggestions > 0,
       typeahead = #suggestions > 0,
       suggest = function()
@@ -1907,22 +2105,25 @@ function PromptView:handle_approval_request(request)
     return
   end
   self.pending_approval_request = request
-  local request_id = request.id and tostring(request.id) or nil
-  MessageBox.warning(
-    request.title or "Assistant Approval",
-    request.body or "Approve this assistant action?",
-    function(_, button_id)
-      if self.pending_approval_request
-        and (not request_id or tostring(self.pending_approval_request.id) == request_id)
-      then
-        self.pending_approval_request = nil
-      end
-      local decision = button_id == 1 and "accept" or "decline"
+  local choices = {}
+  for _, option in ipairs(request.options or {}) do
+    if option.decision then
+      table.insert(choices, { text = option.label or option.decision, decision = option.decision, info = option.description })
+    end
+  end
+  if #choices == 0 then
+    choices = { { text = "Allow", decision = "accept" }, { text = "Deny", decision = "decline" } }
+  end
+  self:enter_interaction("approval", request, request.title or "Assistant Approval", {
+    suggest = function() return choices end,
+    validate = function(_, choice) return choice ~= nil end,
+    submit = function(_, choice)
+      self.pending_approval_request = nil
       self.backend:resolve_approval(
         self.agent,
         self.conversation,
         request,
-        decision,
+        choice and choice.decision or "decline",
         function(ok, err)
           if not ok then
             core.error("Assistant: could not answer approval request: %s", err or "unknown error")
@@ -1932,8 +2133,7 @@ function PromptView:handle_approval_request(request)
       )
       self:refresh()
     end,
-    MessageBox.BUTTONS_YES_NO
-  )
+  })
 end
 
 ---Handle tool call request.
@@ -1962,7 +2162,7 @@ function PromptView:handle_tool_call_request(request)
       { text = "Deny", decision = "deny", info = "Return a denial result to the assistant." }
     }
   end
-  core.command_view:enter("Approve tool", {
+  self:enter_interaction("tool", request, "Approve tool", {
     show_suggestions = true,
     typeahead = true,
     suggest = function()
@@ -2004,6 +2204,13 @@ end
 
 ---Handle respond to pending request.
 function PromptView:respond_to_pending_request()
+  if self.interaction_current then
+    self.request_panel:show()
+    self.request_panel:focus()
+    self.request_panel:schedule_update()
+    self:refresh_controls()
+    return true
+  end
   if self.pending_tool_call_request then
     self:handle_tool_call_request(self.pending_tool_call_request)
     return true
@@ -2026,14 +2233,15 @@ end
 
 ---Cancel the active operation.
 function PromptView:cancel()
+  self.prompt_queue_paused = #self.prompt_queue > 0
+  self.submit_generation = (self.submit_generation or 0) + 1
+  self:clear_interactions()
   if self.backend then self.backend:cancel() end
   if self.backend and self.backend.finish_request then self.backend:finish_request() end
   if self.agent and self.agent.set_loading then self.agent:set_loading(false) end
-  self.submit_generation = (self.submit_generation or 0) + 1
   self.conversation:set_status("cancelled")
   self.pending_assistant = nil
   self.active_prompt_turn = false
-  self.prompt_queue = {}
   self.pending_user_input_request = nil
   self.pending_approval_request = nil
   self.pending_tool_call_request = nil
@@ -2078,6 +2286,7 @@ end
 
 ---Handle clear prompt.
 function PromptView:clear_prompt()
+  self.prompt_history = nil
   set_doc_text(self.prompt_doc, "")
 end
 
@@ -2234,6 +2443,8 @@ end
 ---Update update.
 function PromptView:update()
   if not PromptView.super.update(self) then return end
+  self:ensure_conversation_title()
+  self:drain_prompt_queue()
   local pos = self:get_position()
   local size = self:get_size()
   local padding = style.padding.x
@@ -2294,6 +2505,9 @@ function PromptView:update()
   self.line:set_position(0, toolbar_y + toolbar_h + style.padding.y)
   self.line:set_size(size.x, nil)
   local prompt_height = (config.plugins.assistant and config.plugins.assistant.prompt_height) or 140
+  if self.request_panel:is_visible() then
+    prompt_height = math.min(prompt_height, math.max(36 * SCALE, size.y * 0.16))
+  end
   local activity_height = math.max(
     widget_height(self.activity),
     widget_height(self.insert_file_button),
@@ -2307,7 +2521,24 @@ function PromptView:update()
   local bottom = size.y - bottom_padding
   local prompt_y = bottom - prompt_height
   local activity_y = prompt_y - activity_height - style.padding.y
-  local transcript_height = math.max(40, activity_y - top - style.padding.y)
+  local transcript_bottom = activity_y - style.padding.y
+  if self.queue_panel:is_visible() then
+    local height = math.min(self.queue_panel:preferred_height(), math.max(0, (transcript_bottom - top) * 0.3))
+    self.queue_panel:set_position(0, transcript_bottom - height)
+    self.queue_panel:set_size(size.x, height)
+    self.queue_panel:update()
+    transcript_bottom = transcript_bottom - height - style.padding.y
+  end
+  if self.request_panel:is_visible() then
+    local available = math.max(0, transcript_bottom - top)
+    self.request_panel:set_size(size.x)
+    local height = math.min(self.request_panel:preferred_height(), math.max(0, available - 60 * SCALE))
+    self.request_panel:set_position(0, transcript_bottom - height)
+    self.request_panel:set_size(size.x, height)
+    self.request_panel:update()
+    transcript_bottom = transcript_bottom - height - style.padding.y
+  end
+  local transcript_height = math.max(0, transcript_bottom - top)
 
   self.transcript.position.x = pos.x
   self.transcript.position.y = pos.y + top
@@ -2406,6 +2637,9 @@ end
 
 ---Handle on mouse pressed.
 function PromptView:on_mouse_pressed(button, x, y, clicks)
+  if self.request_panel:is_visible() and self.request_panel:mouse_on_top(x, y) then
+    return PromptView.super.on_mouse_pressed(self, button, x, y, clicks)
+  end
   if not View.set_floating and PromptView.transcript_menu.show_context_menu then
     return PromptView.transcript_menu:on_mouse_pressed(button, x, y, clicks)
   end

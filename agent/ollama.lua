@@ -47,7 +47,7 @@ end
 ---@return table payload
 function Ollama:build_payload(conversation)
   local payload = Ollama.super.build_payload(self, conversation)
-  payload.keep_alive = self.keep_alive
+  payload.keep_alive = tonumber(self.keep_alive) or self.keep_alive
   return payload
 end
 

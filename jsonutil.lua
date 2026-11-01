@@ -34,10 +34,10 @@ local function escape_char(c)
 end
 
 ---Handle encode string.
-local function encode_string(value)
-  if value == core_json.null then return "null" end
+local function encode_string(value, literal)
+  if not literal and value == core_json.null then return "null" end
   local flag = core_json.number_flag
-  if type(flag) == "string"
+  if not literal and type(flag) == "string"
     and #value > #flag
     and value:sub(1, #flag) == flag
   then
@@ -80,7 +80,7 @@ local function encode_table(value, state, stack)
     if type(key) ~= "string" then
       error("invalid table: mixed or invalid key types")
     end
-    result[#result + 1] = encode_string(key) .. ":" .. encode_value(item, state, stack)
+    result[#result + 1] = encode_string(key, state.literal_strings) .. ":" .. encode_value(item, state, stack)
   end
   stack[value] = nil
   return "{" .. table.concat(result, ",") .. "}"
@@ -90,7 +90,7 @@ encode_value = function(value, state, stack)
   maybe_yield(state)
   local kind = type(value)
   if kind == "nil" then return "null" end
-  if kind == "string" then return encode_string(value) end
+  if kind == "string" then return encode_string(value, state.literal_strings) end
   if kind == "number" then
     if value ~= value or value <= -math.huge or value >= math.huge then
       error("unexpected number value '" .. tostring(value) .. "'")
@@ -102,7 +102,7 @@ encode_value = function(value, state, stack)
   error("unexpected type '" .. kind .. "'")
 end
 
----Handle encode.
+---Encode compact JSON; literal_strings disables Pragtical sentinel interpretation.
 ---@param value any
 ---@param options table|boolean|nil
 ---@return string

@@ -90,6 +90,8 @@ test.describe("assistant app-server backend", function()
       '{"id":1,"result":{}}\n',
       '{"id":2,"result":{"thread":{"id":"thr_1"}}}\n',
       '{"id":3,"result":{"turn":{"id":"turn_1","status":"inProgress"}}}\n',
+      '{"method":"error","params":{"error":{"message":"temporary disconnect"},"willRetry":true,"threadId":"thr_1","turnId":"turn_1"}}\n',
+      '{"method":"thread/status/changed","params":{"threadId":"thr_1","status":{"type":"idle"}}}\n',
       '{"method":"item/agentMessage/delta","params":{"delta":"po"}}\n',
       '{"method":"item/agentMessage/delta","params":{"delta":"ng"}}\n',
       '{"method":"turn/completed","params":{"turn":{"id":"turn_1","status":"completed"}}}\n'
@@ -113,7 +115,7 @@ test.describe("assistant app-server backend", function()
       if ok and meta and meta.done then response = text end
     end)
 
-    coroutine.yield(0.4)
+    coroutine.yield(0.5)
 
     test.equal(conversation.codex_thread_id, "thr_1")
     test.equal(response, "pong")

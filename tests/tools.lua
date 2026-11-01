@@ -1165,6 +1165,35 @@ Here is the patch:
     test.equal(result:find("Two", 1, true) == nil, true)
   end)
 
+  test.it("reports rate limits without dumping HTML error pages", function()
+    config.plugins.assistant.web_allow_hosts = { "example.com" }
+    http.request = function(_, url, options)
+      options.on_done(true, nil, "<!doctype html><html>" .. string.rep("error", 20000) .. "</html>", {
+        status = 429, headers = { ["Retry-After"] = "60" }, url = url
+      })
+    end
+    local ok, result = tools.web_fetch("https://example.com/page")
+    test.equal(ok, false)
+    test.ok(result:find("HTTP 429", 1, true))
+    test.ok(result:find("Retry-After: 60", 1, true))
+    test.equal(result:find("<!doctype", 1, true), nil)
+    test.ok(#result < 1024)
+  end)
+
+  test.it("rejects search challenge pages instead of returning their links", function()
+    config.plugins.assistant.web_search_url = "https://search.example/html"
+    config.plugins.assistant.web_allow_hosts = { "search.example" }
+    http.request = function(_, url, options)
+      options.on_done(true, nil,
+        '<!doctype html><html><form id="challenge-form"><a href="https://search.example/help">Help</a></form></html>',
+        { status = 202, headers = {}, url = url })
+    end
+    local ok, result = tools.web_search("hello world")
+    test.equal(ok, false)
+    test.ok(result:find("CAPTCHA", 1, true))
+    test.equal(result:find("<form", 1, true), nil)
+  end)
+
   test.it("extracts results from configured html search pages", function()
     config.plugins.assistant.web_search_url = "https://search.example/html"
     config.plugins.assistant.web_search_query_param = "q"
@@ -1193,7 +1222,7 @@ Here is the patch:
     test.equal(result:find("<!doctype html>", 1, true), nil)
   end)
 
-  test.it("returns raw html when search result extraction fails", function()
+  test.it("reports unparseable search pages without dumping raw HTML", function()
     config.plugins.assistant.web_search_url = "https://search.example/html"
     config.plugins.assistant.web_search_query_param = "q"
     config.plugins.assistant.web_allow_hosts = { "search.example" }
@@ -1207,10 +1236,37 @@ Here is the patch:
 
     local ok, result = tools.web_search("hello world", 1)
 
+    test.equal(ok, false)
+    test.ok(result:find("No search results could be extracted", 1, true))
+    test.equal(result:find("<!doctype html>", 1, true), nil)
+    test.equal(result:find("raw results page", 1, true), nil)
+  end)
+
+  test.it("rejects browser challenges in fetch and find even with successful HTTP statuses", function()
+    config.plugins.assistant.web_allow_hosts = { "example.com" }
+    http.request = function(_, url, options)
+      options.on_done(true, nil, "<!doctype html><html><title>Captcha</title></html>", {
+        status = 202, headers = {}, url = url
+      })
+    end
+    local ok, result = tools.web_fetch("https://example.com/page")
+    test.equal(ok, false)
+    test.ok(result:find("CAPTCHA", 1, true))
+    ok, result = tools.web_find("https://example.com/page", "Captcha")
+    test.equal(ok, false)
+    test.ok(result:find("CAPTCHA", 1, true))
+  end)
+
+  test.it("does not reject ordinary pages containing CAPTCHA-protected contact forms", function()
+    config.plugins.assistant.web_allow_hosts = { "example.com" }
+    http.request = function(_, url, options)
+      options.on_done(true, nil,
+        '<!doctype html><html><title>Contact</title><p>Documentation</p><form><div class="g-recaptcha"></div></form></html>',
+        { status = 200, headers = {}, url = url })
+    end
+    local ok, result = tools.web_fetch("https://example.com/page")
     test.equal(ok, true)
-    test.equal(result:find("Raw HTML follows", 1, true) ~= nil, true)
-    test.equal(result:find("<!doctype html>", 1, true) ~= nil, true)
-    test.equal(result:find("raw results page", 1, true) ~= nil, true)
+    test.ok(result:find("Documentation", 1, true))
   end)
 
   test.it("finds text in fetched web bodies", function()
@@ -1223,6 +1279,32 @@ Here is the patch:
 
     test.equal(ok, true)
     test.equal(result, "2:needle beta")
+  end)
+
+  test.it("does not interpret unmatched literal web searches as Lua patterns", function()
+    config.plugins.assistant.web_allow_hosts = { "example.com" }
+    http.request = function(_, url, options)
+      options.on_done(true, nil, "axb\nalpha\n", { status = 200, headers = {}, url = url })
+    end
+    local ok, result = tools.web_find("https://example.com/page", "a.b")
+    test.equal(ok, true)
+    test.equal(result, "No matches.")
+    ok, result = tools.web_find("https://example.com/page", "[")
+    test.equal(ok, true)
+    test.equal(result, "No matches.")
+    ok, result = tools.web_find("https://example.com/page", "a.b", false)
+    test.equal(ok, true)
+    test.equal(result, "1:axb")
+  end)
+
+  test.it("returns a tool error for malformed web search patterns", function()
+    config.plugins.assistant.web_allow_hosts = { "example.com" }
+    http.request = function(_, url, options)
+      options.on_done(true, nil, "alpha\n", { status = 200, headers = {}, url = url })
+    end
+    local ok, result = tools.web_find("https://example.com/page", "[", false)
+    test.equal(ok, false)
+    test.ok(result:find("invalid Lua pattern", 1, true))
   end)
 
   test.it("returns current system time", function()

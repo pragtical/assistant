@@ -2,6 +2,7 @@ local test = require "core.test"
 dofile("tests/helper.inc")
 local http = require "core.http"
 local json = require "core.json"
+local config = require "core.config"
 local Conversation = require "plugins.assistant.conversation"
 local Anthropic = require "plugins.assistant.agent.anthropic"
 local DeepSeekAnthropic = require "plugins.assistant.agent.deepseek_anthropic"
@@ -9,6 +10,14 @@ local AnthropicBackend = require "plugins.assistant.backend.anthropic"
 local tools = require "plugins.assistant.tools"
 
 test.describe("assistant Anthropic backend", function()
+  local old_reasoning_activity_messages
+  test.before_each(function()
+    old_reasoning_activity_messages = config.plugins.assistant.reasoning_activity_messages
+    config.plugins.assistant.reasoning_activity_messages = true
+  end)
+  test.after_each(function()
+    config.plugins.assistant.reasoning_activity_messages = old_reasoning_activity_messages
+  end)
   local function run_background_threads_immediately()
     local old_add_background_thread = core.add_background_thread
     local old_add_thread = core.add_thread
@@ -203,7 +212,7 @@ test.describe("assistant Anthropic backend", function()
         }))
         options.on_chunk(event("content_block_stop", { index = 0 }))
         options.on_chunk(event("message_delta", {
-          delta = { stop_reason = "max_tokens" },
+          delta = { stop_reason = "tool_use" },
           usage = {
             input_tokens = 10,
             output_tokens = 8192
@@ -542,6 +551,7 @@ test.describe("assistant Anthropic backend", function()
           message = {
             usage = {
               input_tokens = 10,
+              cache_read_input_tokens = 50,
               output_tokens = 0
             }
           }
@@ -563,8 +573,11 @@ test.describe("assistant Anthropic backend", function()
           index = 0,
           delta = {
             type = "signature_delta",
-            signature = "sig-1"
+            signature = "sig-"
           }
+        }))
+        options.on_chunk(event("content_block_delta", {
+          index = 0, delta = { type = "signature_delta", signature = "1" }
         }))
         options.on_chunk(event("content_block_stop", { index = 0 }))
         options.on_chunk(event("content_block_start", {
@@ -637,15 +650,17 @@ test.describe("assistant Anthropic backend", function()
     local conversation = Conversation(agent, "project")
     local backend = AnthropicBackend()
     local done_text
+    local done_usage
 
     backend:send(agent, conversation, function(ok, _, text, meta)
-      if ok and meta and meta.done then done_text = text end
+      if ok and meta and meta.done then done_text, done_usage = text, meta.usage end
     end)
 
     http.request = old_request
     restore_background_threads()
     test.equal(requests, 2)
     test.equal(done_text, "done")
+    test.equal(done_usage.total_tokens, 21)
     local assistant_message
     for _, message in ipairs(second_body.messages or {}) do
       if message.role == "assistant"

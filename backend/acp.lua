@@ -565,6 +565,12 @@ end
 ---@return string? errmsg
 function AcpBackend:start(agent, conversation)
   if self.transport and self.transport:is_running() then return true end
+  self.initialized = false
+  self.server_capabilities = {}
+  self.supports_modes = false
+  self.auth_methods = nil
+  self.active_session_id = nil
+  self.pending_requests = {}
   local options = {
     command = agent.command,
     transport = agent.transport or "stdio",
@@ -1120,6 +1126,7 @@ function AcpBackend:handle_update(agent, conversation, msg, state, callback)
   append_raw_message(conversation, "acp-recv", msg)
   append_protocol_log(agent, conversation, "recv", msg)
   if capture_response(state, msg) then return end
+  if state.loading_session and msg.method == "session/update" then return end
   if msg.id ~= nil and msg.method and self:handle_client_request(agent, conversation, msg, state, callback) then
     return
   end
@@ -1227,7 +1234,11 @@ end
 ---@param conversation assistant.Conversation
 ---@param callback fun(ok: boolean, errmsg?: string, response?: string, meta?: table)
 function AcpBackend:send(agent, conversation, callback)
-  self:begin_request()
+  local request_id = self:begin_request()
+  local cancel_epoch = self.cancel_epoch
+  local function is_cancelled()
+    return request_id ~= self.request_id or self:is_cancelled(cancel_epoch)
+  end
   agent:set_loading(true)
   set_status(conversation, "starting")
   local ok, errmsg = self:start(agent, conversation)
@@ -1238,6 +1249,7 @@ function AcpBackend:send(agent, conversation, callback)
     callback(false, errmsg or "could not start ACP agent")
     return
   end
+  local transport = self.transport
   core.add_background_thread(function()
     local buffer = ""
     local stderr = {}
@@ -1256,16 +1268,20 @@ function AcpBackend:send(agent, conversation, callback)
     local ok_init, init_err = self:ensure_initialized(agent, conversation, state)
     if not ok_init then state.error = init_err end
     local session_request_id
+    local load_request_id
     local mode_request_id
     local prompt_request_id
 
-    while self.transport and self.transport:is_running() and not self:is_cancelled() and not state.error and not state.done do
-      local out = self.transport:read(READ_SIZE)
+    while transport:is_running() and not is_cancelled() and not state.error and not state.done do
+      local out = transport:read(READ_SIZE)
       if out and out ~= "" then
         state.last_activity_at = system.get_time()
         buffer = parse_jsonl(buffer .. out, function(msg)
           protocol_log("Assistant ACP <- %s", jsonutil.encode(msg))
           self:handle_update(agent, conversation, msg, state, callback)
+          if load_request_id and tostring(msg.id) == tostring(load_request_id) and not msg.method then
+            state.loading_session = false
+          end
         end)
         flush_ui_update(callback, state)
       end
@@ -1274,6 +1290,9 @@ function AcpBackend:send(agent, conversation, callback)
         conversation.acp_session_id = nil
         self.active_session_id = nil
         session_request_id = nil
+        load_request_id = nil
+        state.loading_session = false
+        state.did_load_session = false
         mode_request_id = nil
         prompt_request_id = nil
         state.model_config_request_id = nil
@@ -1281,7 +1300,7 @@ function AcpBackend:send(agent, conversation, callback)
         state.stale_session = nil
         set_status(conversation, "starting")
       end
-      local err = self.transport:read_stderr(READ_SIZE)
+      local err = transport:read_stderr(READ_SIZE)
       if err and err ~= "" then
         state.last_activity_at = system.get_time()
         table.insert(stderr, err)
@@ -1298,6 +1317,18 @@ function AcpBackend:send(agent, conversation, callback)
           self.supports_modes = true
         end
         state.did_initialize = true
+      end
+      if self.initialized and conversation.acp_session_id
+        and self.active_session_id ~= conversation.acp_session_id
+        and self.server_capabilities.loadSession and not load_request_id
+      then
+        state.loading_session = true
+        load_request_id = self:request("session/load", {
+          sessionId = conversation.acp_session_id,
+          cwd = conversation.project_dir,
+          mcpServers = jsonutil.empty_array
+        }, agent, conversation)
+        if load_request_id then state.pending[tostring(load_request_id)] = true end
       end
       if self.initialized and not conversation.acp_session_id and not session_request_id then
         session_request_id = self:request("session/new", {
@@ -1320,8 +1351,18 @@ function AcpBackend:send(agent, conversation, callback)
           agent.collaboration_modes = modes
           self.supports_modes = true
         end
-      elseif conversation.acp_session_id then
+      elseif conversation.acp_session_id
+        and self.initialized
+        and (not load_request_id or state.responses[tostring(load_request_id)])
+      then
         self.active_session_id = conversation.acp_session_id
+        if load_request_id and not state.did_load_session then
+          local result = state.responses[tostring(load_request_id)].result or {}
+          remember_config_options(agent, result.configOptions)
+          local modes = advertised_modes(result)
+          if modes then agent.collaboration_modes, self.supports_modes = modes, true end
+          state.did_load_session = true
+        end
       end
       if self.active_session_id
         and not state.model_config_request_id
@@ -1387,6 +1428,13 @@ function AcpBackend:send(agent, conversation, callback)
         and state.responses[tostring(prompt_request_id)]
         and not has_pending_interaction(state)
       then
+        local result = state.responses[tostring(prompt_request_id)].result or {}
+        local reason = result.stopReason
+        if reason == "cancelled" then
+          state.interrupted = true
+        elseif reason == "max_tokens" or reason == "max_turn_requests" or reason == "refusal" then
+          state.error = "ACP agent stopped the response: " .. reason
+        end
         state.done = true
       end
       if not has_pending_interaction(state)
@@ -1397,11 +1445,12 @@ function AcpBackend:send(agent, conversation, callback)
       yield_ui(0.02)
     end
 
+    if request_id ~= self.request_id then return end
     flush_ui_update(callback, state)
     agent:set_loading(false)
     self:finish_request()
 
-    if self:is_cancelled() then
+    if is_cancelled() or state.interrupted then
       set_status(conversation, "cancelled")
       callback(false, "request cancelled")
     elseif state.error then
@@ -1498,6 +1547,7 @@ end
 ---@param agent assistant.agent.Acp
 ---@param callback fun(ok: boolean, errmsg?: string, models?: string[])
 function AcpBackend:list_models(agent, callback)
+  if self.active then callback(false, "ACP request is still active"); return end
   self:begin_request()
   agent:set_loading(true)
 

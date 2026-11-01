@@ -48,7 +48,7 @@ test.describe("assistant cli backend", function()
     local proc = fake_proc({
       '{"type":"thread.started","thread_id":"thread-1"}\n' ..
       '{"type":"item.completed","item":{"type":"agent_message","text":"pong"}}\n' ..
-      '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}\n'
+      '{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":2}}'
     })
     process = {
       REDIRECT_DISCARD = real_process.REDIRECT_DISCARD,
@@ -91,4 +91,25 @@ test.describe("assistant cli backend", function()
     test.equal(done_response, "pong")
     test.equal(done_usage.total_tokens, 12)
   end)
+
+  for _, failure in ipairs {
+    { output = '{"type":"turn.failed","error":{"message":"provider unavailable"}}', code = 0,
+      message = "provider unavailable" },
+    { output = "", code = 7, message = "CLI agent exited with code 7" }
+  } do
+    test.it("reports CLI failure: " .. failure.message, function()
+      local proc = fake_proc({ failure.output }, {}, failure.code)
+      process = { REDIRECT_PIPE = real_process.REDIRECT_PIPE,
+        REDIRECT_DISCARD = real_process.REDIRECT_DISCARD,
+        start = function() return proc end }
+      local agent = Agent { name = "cli-test", backend = "cli" }
+      function agent:build_command() return { "cli-test" } end
+      local err
+      CliBackend():send(agent, Conversation(agent, "/tmp"), function(ok, message)
+        if not ok then err = message end
+      end)
+      coroutine.yield(0.1)
+      test.equal(err, failure.message)
+    end)
+  end
 end)

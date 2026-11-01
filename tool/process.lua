@@ -322,7 +322,7 @@ processtools.tools = {
     activity_label = function() return "Running command" end,
     compact_activity_markdown = process_compact_activity,
     description = "Writes characters to an existing exec_command session and returns recent output.",
-    read_only = true,
+    read_only = false,
     params = {
       { name = "session_id", description = "Identifier of the running exec session.", type = "number" },
       { name = "chars", description = "Bytes to write to stdin; omit or send empty text to poll.", type = "string", required = false },
@@ -351,7 +351,7 @@ processtools.tools = {
     activity_label = function() return "Running command" end,
     compact_activity_markdown = process_compact_activity,
     description = "Close stdin for an existing exec_command session and return recent output.",
-    read_only = true,
+    read_only = false,
     params = {
       { name = "session_id", description = "Identifier of the running exec session.", type = "number" },
       { name = "yield_time_ms", description = "How long to wait for output before returning.", type = "number", required = false },
@@ -365,7 +365,7 @@ processtools.tools = {
     activity_label = function() return "Running command" end,
     compact_activity_markdown = process_compact_activity,
     description = "Interrupt an existing exec_command session and return recent output.",
-    read_only = true,
+    read_only = false,
     params = {
       { name = "session_id", description = "Identifier of the running exec session.", type = "number" },
       { name = "yield_time_ms", description = "How long to wait for output before returning.", type = "number", required = false },
@@ -379,7 +379,7 @@ processtools.tools = {
     activity_label = function() return "Running command" end,
     compact_activity_markdown = process_compact_activity,
     description = "Terminate an existing exec_command session and return recent output.",
-    read_only = true,
+    read_only = false,
     params = {
       { name = "session_id", description = "Identifier of the running exec session.", type = "number" },
       { name = "force", description = "Kill instead of terminate when true.", type = "boolean", required = false },
