@@ -9,12 +9,14 @@ local assistant_tools = require "plugins.assistant.tools"
 local tool_context = require "plugins.assistant.tool_context"
 local transport = require "plugins.assistant.backend.transport"
 local Tool = require "plugins.assistant.tool"
+local Terminal = require "plugins.assistant.backend.acp_terminal"
 
 ---Agent Client Protocol backend.
 ---@class assistant.backend.AcpBackend : assistant.Backend
 ---@field transport assistant.transport|nil
 ---@field initialized boolean
 ---@field next_id integer
+---@field closed boolean
 ---@field pending table
 local AcpBackend = Backend:extend()
 
@@ -158,6 +160,12 @@ local function capture_response(state, msg)
   if not key or not state.pending[key] then return false end
   state.responses[key] = msg
   state.pending[key] = nil
+  if state.callbacks and state.callbacks[key] then
+    local callback = state.callbacks[key]
+    state.callbacks[key] = nil
+    callback(not msg.error, response_error_text(msg), msg.result, msg.error)
+    return true
+  end
   if msg.error then
     local err = response_error_text(msg)
     if state.allow_stale_session_retry and not state.did_retry_stale_session and stale_session_error(err) then
@@ -214,7 +222,9 @@ end
 local function last_user_message(conversation)
   for i = #conversation.messages, 1, -1 do
     local message = conversation.messages[i]
-    if message.role == "user" then return message.message or "" end
+    if message.role == "user" and not (message.meta and message.meta.provider_only) then
+      return message.message or ""
+    end
   end
   return ""
 end
@@ -449,8 +459,34 @@ local function activity_path(call)
   end
 end
 
----Add activity.
+local activity_caches = setmetatable({}, { __mode = "k" })
+
+-- Index ID-addressed entities incrementally instead of scanning history per chunk.
+local function find_activity(conversation, key)
+  local messages, cache = conversation.messages, activity_caches[conversation]
+  if not cache or cache.messages ~= messages or #messages < cache.count
+    or cache.tail ~= messages[cache.count] then
+    cache = { messages = messages, count = 0, entries = {} }
+    activity_caches[conversation] = cache
+  end
+  for index = cache.count + 1, #messages do
+    local entry = messages[index]
+    local id = entry.meta and entry.meta.acp_activity_key
+    if id then cache.entries[id] = { entry = entry, index = index } end
+  end
+  cache.count, cache.tail = #messages, messages[#messages]
+  local found = cache.entries[key]
+  if found and messages[found.index] == found.entry then return found.entry end
+end
+
+---Add activity or patch an existing ID-addressed activity in place.
 local function add_activity(conversation, text, key)
+  local entry = key and not key:match("^thought:") and find_activity(conversation, key)
+  if entry then
+    entry.message = text
+    conversation:touch()
+    return entry
+  end
   text = tostring(text or "")
   if text == "" then return end
   local last = conversation:last()
@@ -460,7 +496,7 @@ local function add_activity(conversation, text, key)
   then
     return
   end
-  conversation:add("activity", text, {
+  return conversation:add("activity", text, {
     autosave = false,
     meta = {
       acp_activity = true,
@@ -474,6 +510,13 @@ local function tool_activity_text(update, conversation)
   local call = update.toolCall or update.tool_call or update.call or update
   local title = first_text(call.title, update.title, call.name, call.tool, "ACP tool activity")
   local lines = { title }
+  local raw_input = call.rawInput or call.raw_input or update.rawInput or update.raw_input
+  local run_command = type(raw_input) == "table" and (raw_input.command or raw_input.cmd)
+  if type(run_command) == "string" and run_command ~= "" then
+    local reason = Tool.command_reason(raw_input) or Tool.command_reason(call) or Tool.command_reason(update)
+    if reason then table.insert(lines, "Reason: " .. reason .. "\n") end
+    table.insert(lines, "Command:\n\n" .. Tool.fenced(run_command, "sh"))
+  end
   local raw_path = activity_path(call) or activity_path(update)
   local path = short_path(raw_path)
   if raw_path then
@@ -523,6 +566,7 @@ end
 ---Create a new instance.
 function AcpBackend:new()
   self.super.new(self, "acp")
+  self.closed = false
   self.transport = nil
   self.next_id = 1
   self.initialized = false
@@ -538,6 +582,15 @@ end
 
 ---Stop the ACP transport and clear session state.
 function AcpBackend:close()
+  if self.closed then return end
+  self.closed = true
+  AcpBackend.super.cancel(self)
+  self.active = false
+  self.on_event = nil
+  self.idle_generation = (self.idle_generation or 0) + 1
+  self.current_state = nil
+  self.available_commands = nil
+  for _, terminal in pairs(self.terminals) do Terminal.kill(terminal) end
   if self.transport then self.transport:stop() end
   self.transport = nil
   self.initialized = false
@@ -547,11 +600,23 @@ function AcpBackend:close()
   self.client_info = nil
   self.active_session_id = nil
   self.pending_requests = {}
+  self.url_elicitations = {}
   self.terminals = {}
+  self.read_buffer = ""
 end
 
 ---Request cancellation for the active ACP session.
 function AcpBackend:cancel()
+  self.current_state = nil
+  for _, pending in pairs(self.pending_requests) do
+    local request = pending.request
+    self:respond(request.provider_id, request.elicitation and { action = "cancel" }
+      or request.local_action and nil or { outcome = { outcome = "cancelled" } },
+      request.local_action and "ACP action cancelled" or nil, pending.agent, pending.conversation)
+  end
+  for _, terminal in pairs(self.terminals) do Terminal.kill(terminal) end
+  self.pending_requests = {}
+  self.url_elicitations = {}
   if self.active_session_id and self.transport and self.transport:is_running() then
     self:notify("session/cancel", { sessionId = self.active_session_id })
   end
@@ -564,13 +629,19 @@ end
 ---@return boolean ok
 ---@return string? errmsg
 function AcpBackend:start(agent, conversation)
+  if self.closed then return false, "ACP backend is closed" end
   if self.transport and self.transport:is_running() then return true end
+  for _, terminal in pairs(self.terminals) do Terminal.kill(terminal) end
+  self.terminals = {}
   self.initialized = false
   self.server_capabilities = {}
   self.supports_modes = false
   self.auth_methods = nil
   self.active_session_id = nil
   self.pending_requests = {}
+  self.url_elicitations = {}
+  self.read_buffer = ""
+  self.available_commands = nil
   local options = {
     command = agent.command,
     transport = agent.transport or "stdio",
@@ -580,22 +651,23 @@ function AcpBackend:start(agent, conversation)
     cwd = conversation and conversation.project_dir or (core.root_project() and core.root_project().path) or "."
   }
   self.transport = transport.new(options)
-  if self.transport.startup_error then
-    return false, self.transport.startup_error
+  local current = self.transport
+  local function failed(message)
+    current:stop()
+    if self.transport == current then self.transport = nil end
+    return false, message
   end
+  if current.startup_error then return failed(current.startup_error) end
   local started = system.get_time()
-  while self.transport:is_starting() do
+  while not self.closed and self.transport == current and current:is_starting() do
     if system.get_time() - started > 10 then
-      return false, "timed out starting ACP transport"
+      return failed("timed out starting ACP transport")
     end
     yield_ui(0.02)
   end
-  if self.transport.startup_error then
-    return false, self.transport.startup_error
-  end
-  if not self.transport:is_running() then
-    return false, "ACP transport stopped"
-  end
+  if self.closed or self.transport ~= current then return failed("ACP backend is closed") end
+  if current.startup_error then return failed(current.startup_error) end
+  if not current:is_running() then return failed("ACP transport stopped") end
   self.next_id = 1
   return true
 end
@@ -607,17 +679,20 @@ end
 ---@return boolean ok
 ---@return string? errmsg
 function AcpBackend:write_message(message, agent, conversation)
+  if self.closed then return false, "ACP backend is closed" end
   if not (self.transport and self.transport:is_running()) then
     return false, "ACP transport is not running"
   end
   local data = jsonutil.encode(message) .. "\n"
+  local current = self.transport
   protocol_log("Assistant ACP -> %s", data)
   append_protocol_log(agent, conversation, "send", message)
   append_raw_message(conversation, "acp-send", message)
   local total = 0
   local failures = 0
   while total < #data do
-    local written, err = self.transport:write(data:sub(total + 1, total + WRITE_SIZE))
+    if self.closed or self.transport ~= current then return false, "ACP backend is closed" end
+    local written, err = current:write(data:sub(total + 1, total + WRITE_SIZE))
     if err then return false, err end
     written = tonumber(written) or 0
     total = total + written
@@ -751,14 +826,16 @@ local function advertised_modes(result)
 end
 
 ---Handle flatten select options.
-local function flatten_select_options(options, out)
+local function flatten_select_options(options, out, seen)
   out = out or {}
+  seen = seen or {}
   if type(options) ~= "table" then return out end
   for _, item in ipairs(options) do
     if type(item) == "table" then
       if type(item.options) == "table" then
-        flatten_select_options(item.options, out)
-      elseif item.value ~= nil then
+        flatten_select_options(item.options, out, seen)
+      elseif item.value ~= nil and not seen[item.value] then
+        seen[item.value] = true
         table.insert(out, item)
       end
     end
@@ -871,9 +948,22 @@ end
 
 ---Handle remember config options.
 local function remember_config_options(agent, config_options)
+  agent.acp_config_options = config_options or {}
   local labels, mapping = model_options_from_config(config_options)
   local reasoning_mapping = reasoning_options_from_config(config_options)
   agent.acp_reasoning_options = next(reasoning_mapping) and reasoning_mapping or nil
+  if type(config_options) == "table" then
+    agent.acp_session_reasoning_effort = false
+    for _, option in ipairs(config_options) do
+      if option_category(option) == "thought_level" then
+        local current = option.currentValue or option.current_value
+        for effort, choice in pairs(reasoning_mapping) do
+          if choice.value == tostring(current) then agent.acp_session_reasoning_effort = effort; break end
+        end
+      end
+    end
+  end
+  agent.acp_model_options = #labels > 0 and mapping or nil
   if #labels > 0 then
     agent.acp_model_options = mapping
     return labels
@@ -882,16 +972,25 @@ local function remember_config_options(agent, config_options)
 end
 
 ---Handle selected model option.
-local function selected_model_option(agent)
-  if not (agent and agent.model and agent.model ~= "") then return nil end
+local function selected_model_option(agent, model)
+  model = model or agent and agent.model
+  if not (agent and model and model ~= "") then return nil end
   local options = agent.acp_model_options
-  return type(options) == "table" and options[agent.model] or nil
+  if type(options) ~= "table" then return nil end
+  if options[model] then return options[model] end
+  for label, option in pairs(options) do
+    if option.value == model or normalized_config_token(model) == "auto"
+      and (normalized_config_token(label) == "auto" or normalized_config_token(option.value) == "auto") then
+      return option
+    end
+  end
 end
 
 ---Handle selected reasoning option.
 ---@param agent assistant.agent.Acp
 ---@return table|nil option
 local function selected_reasoning_option(agent)
+  if agent.acp_prefer_session_config then return nil end
   if not (agent and agent.configured_reasoning_effort) then return nil end
   local effort = agent:configured_reasoning_effort()
   if not effort then return nil end
@@ -965,7 +1064,10 @@ local function sync_current_config(agent, conversation, config_options)
   local model_option, model_value = select_current_config_option(config_options, "model")
   if model_option and model_value and agent then
     local label = select_option_label(model_option, model_value)
-    if label and label ~= "" then agent.model = tostring(label) end
+    if label and label ~= "" then
+      agent.model = tostring(label)
+      if conversation then conversation.model = agent.model end
+    end
   end
 
   local modes = collaboration_modes_from_config(config_options)
@@ -980,6 +1082,17 @@ local function sync_current_config(agent, conversation, config_options)
   local _, mode_value = select_current_config_option(config_options, "mode")
   if mode_value and conversation then
     conversation.collaboration_mode = mode_value
+  end
+  if config_options then
+    agent.acp_prefer_session_config = true
+    local _, value = select_current_config_option(config_options, "thought_level")
+    for effort, option in pairs(agent.acp_reasoning_options or {}) do
+      if option.value == value then
+        agent.reasoning_effort = effort
+        if conversation then conversation.reasoning_effort = effort end
+        break
+      end
+    end
   end
 end
 
@@ -1033,13 +1146,69 @@ end
 function AcpBackend:handle_client_request(agent, conversation, msg, state, callback)
   local method = msg.method
   local params = msg.params or {}
-  if method == "fs/read_text_file" or method == "fs/readTextFile" then
+  if self:is_cancelled() then
+    if method == "elicitation/create" then self:respond(msg.id, { action = "cancel" }, nil, agent, conversation)
+    elseif method == "session/request_permission" then
+      self:respond(msg.id, { outcome = { outcome = "cancelled" } }, nil, agent, conversation)
+    else self:respond(msg.id, nil, "ACP request cancelled", agent, conversation) end
+    return true
+  end
+  if params.sessionId and self.active_session_id and params.sessionId ~= self.active_session_id then
+    self:respond(msg.id, nil, "request targets an inactive ACP session", agent, conversation)
+    return true
+  end
+  if method == "elicitation/create" then
+    local Elicitation = require "plugins.assistant.backend.acp_elicitation"
+    local mode = params.mode
+    local capabilities = agent.client_capabilities and agent.client_capabilities.elicitation or {}
+    if type(capabilities) ~= "table" then capabilities = {} end
+    local supported = capabilities[mode] and capabilities[mode] ~= json.null
+    local fields, err
+    if mode == "form" then fields, err = Elicitation.fields(params.requestedSchema)
+    elseif mode == "url" and not Elicitation.url(params.url) then err = "Only HTTPS elicitation URLs without credentials are allowed" end
+    if not params.sessionId and params.requestId == nil then err = "Elicitation has no request or session scope" end
+    if mode == "url" and type(params.elicitationId) ~= "string" then err = "Missing elicitation ID" end
+    self.url_elicitations = self.url_elicitations or {}
+    if mode == "url" and self.url_elicitations[params.elicitationId] then err = "Duplicate elicitation ID" end
+    if not supported or err then
+      self:respond(msg.id, nil, { code = -32602, message = err or "Unsupported elicitation mode" }, agent, conversation)
+      return true
+    end
+    local id = request_key(msg.id)
+    local request = { id = id, provider_id = msg.id, state = state, elicitation = params,
+      fields = fields, title = "ACP request", body = params.message }
+    state.pending_requests[id] = request
+    self.pending_requests[id] = { agent = agent, conversation = conversation, request = request }
+    if mode == "url" then self.url_elicitations[params.elicitationId] = request end
+    emit_update(callback, state, state.response, { event = "user_input_request", partial = true, request = request }, true)
+    return true
+  elseif method == "fs/read_text_file" or method == "fs/readTextFile" then
+    local first, limit = tonumber(params.line or 1), tonumber(params.limit)
+    if not first or first < 1 or first % 1 ~= 0
+      or (params.limit ~= nil and (not limit or limit < 0 or limit % 1 ~= 0)) then
+      self:respond(msg.id, nil, "invalid file line range", agent, conversation)
+      return true
+    end
     local path, err = assert_project_path(params.path or params.uri, conversation, true)
     if not path then
       self:respond(msg.id, nil, err, agent, conversation)
       return true
     end
-    local data, read_err = tool_context.read_file(path)
+    local data, read_err
+    for _, doc in ipairs(core.docs or {}) do
+      if doc.abs_filename and common.normalize_path(doc.abs_filename) == common.normalize_path(path) then
+        data = doc:get_text(1, 1, math.huge, math.huge)
+        break
+      end
+    end
+    if data == nil then data, read_err = tool_context.read_file(path) end
+    if data and (params.line ~= nil or params.limit ~= nil) then
+      local lines = tool_context.split_lines(data)
+      local last = math.min(#lines, limit and first + limit - 1 or #lines)
+      local trailing = last >= first and (last < #lines or data:sub(-1) == "\n")
+      data = first <= last and table.concat(lines, "\n", first, last) or ""
+      if trailing then data = data .. "\n" end
+    end
     self:respond(msg.id, read_err and nil or { content = data or "" }, read_err, agent, conversation)
     return true
   elseif method == "fs/write_text_file" or method == "fs/writeTextFile" then
@@ -1053,40 +1222,60 @@ function AcpBackend:handle_client_request(agent, conversation, msg, state, callb
       return true
     end
     local contents = params.content or params.text or ""
-    local ok, write_err = assistant_tools.write(path, contents)
-    self:respond(msg.id, ok and { ok = true } or nil, write_err, agent, conversation)
+    self:request_local_action(agent, conversation, msg, state, callback,
+      "Write file: " .. path, function()
+        local ok, write_err = tool_context.with_active_conversation(conversation, function()
+          return assistant_tools.write(path, contents)
+        end, { confirm = function() return true end })
+        return ok and {} or nil, write_err
+      end)
     return true
   elseif method == "terminal/create" then
     if agent:normalize_collaboration_mode(conversation.collaboration_mode) == "plan" then
       self:respond(msg.id, nil, "terminal execution is denied in Plan mode", agent, conversation)
       return true
     end
-    local cmd = command_text(params)
-    local ok, result = assistant_tools.exec_command(
-      cmd,
-      params.cwd or conversation.project_dir,
-      nil,
-      nil,
-      nil,
-      params.timeout_ms or params.timeoutMs or 30000
-    )
-    local id = "terminal-" .. tostring(self.next_terminal_id)
-    self.next_terminal_id = self.next_terminal_id + 1
-    self.terminals[id] = { output = result or "", exit_code = ok and 0 or 1 }
-    self:respond(msg.id, { terminalId = id, id = id }, nil, agent, conversation)
+    local cwd, err = assert_project_path(params.cwd or conversation.project_dir, conversation, false)
+    if not cwd then self:respond(msg.id, nil, err, agent, conversation); return true end
+    self:request_local_action(agent, conversation, msg, state, callback,
+      "Run command in " .. cwd .. ":\n\n" .. Tool.fenced(command_text(params), "sh"), function()
+        local terminal, start_err = Terminal.start(params, cwd, params.sessionId or self.active_session_id)
+        if not terminal then return nil, start_err end
+        local id = "terminal-" .. tostring(self.next_terminal_id)
+        self.next_terminal_id = self.next_terminal_id + 1
+        self.terminals[id] = terminal
+        return { terminalId = id }
+      end)
     return true
   elseif method == "terminal/output" or method == "terminal/wait_for_exit" or method == "terminal/waitForExit" then
     local id = params.terminalId or params.id
-    local terminal = self.terminals[id] or { output = "", exit_code = 0 }
-    self:respond(msg.id, {
-      output = terminal.output,
-      exitCode = terminal.exit_code,
-      exited = true
-    }, nil, agent, conversation)
+    local terminal = self.terminals[id]
+    if not terminal or (params.sessionId and terminal.session_id ~= params.sessionId) then
+      self:respond(msg.id, nil, "unknown terminal id: " .. tostring(id), agent, conversation)
+    elseif method == "terminal/output" then
+      self:respond(msg.id, Terminal.output(terminal), nil, agent, conversation)
+    else
+      Terminal.poll(terminal)
+      local status = Terminal.status(terminal)
+      if status then self:respond(msg.id, status, nil, agent, conversation)
+      else terminal.waiters[#terminal.waiters + 1] = msg.id end
+    end
     return true
   elseif method == "terminal/kill" or method == "terminal/release" then
-    self.terminals[params.terminalId or params.id] = nil
-    self:respond(msg.id, { ok = true }, nil, agent, conversation)
+    local id = params.terminalId or params.id
+    local terminal = self.terminals[id]
+    if not terminal or (params.sessionId and terminal.session_id ~= params.sessionId) then
+      self:respond(msg.id, nil, "unknown terminal id: " .. tostring(id), agent, conversation)
+    else
+      Terminal.kill(terminal)
+      if method == "terminal/release" then
+        for _, waiter in ipairs(terminal.waiters) do
+          self:respond(waiter, nil, "terminal released", agent, conversation)
+        end
+        self.terminals[id] = nil
+      end
+      self:respond(msg.id, {}, nil, agent, conversation)
+    end
     return true
   elseif method == "session/request_permission" or method == "session/requestPermission" then
     local request_id = request_key(msg.id)
@@ -1116,6 +1305,32 @@ function AcpBackend:handle_client_request(agent, conversation, msg, state, callb
   return false
 end
 
+---Ask for explicit confirmation before executing client-side mutations.
+function AcpBackend:request_local_action(agent, conversation, msg, state, callback, body, run)
+  local id = request_key(msg.id)
+  local request = { id = id, provider_id = msg.id, title = "Approve ACP action",
+    body = body, state = state, local_action = run }
+  state.pending_requests[id] = request
+  self.pending_requests[id] = { agent = agent, conversation = conversation, request = request }
+  set_status(conversation, "waiting for approval")
+  emit_update(callback, state, state.response, {
+    event = "approval_request", partial = true, request = request
+  }, true)
+end
+
+---Poll live terminals and resolve deferred wait requests without blocking JSON-RPC.
+function AcpBackend:poll_terminals(agent, conversation)
+  for _, terminal in pairs(self.terminals) do
+    Terminal.poll(terminal)
+    local status = Terminal.status(terminal)
+    if status then
+      local waiters = terminal.waiters
+      terminal.waiters = {}
+      for _, id in ipairs(waiters) do self:respond(id, status, nil, agent, conversation) end
+    end
+  end
+end
+
 ---Handle one ACP message or session update from the server.
 ---@param agent assistant.agent.Acp
 ---@param conversation assistant.Conversation
@@ -1126,13 +1341,28 @@ function AcpBackend:handle_update(agent, conversation, msg, state, callback)
   append_raw_message(conversation, "acp-recv", msg)
   append_protocol_log(agent, conversation, "recv", msg)
   if capture_response(state, msg) then return end
-  if state.loading_session and msg.method == "session/update" then return end
-  if msg.id ~= nil and msg.method and self:handle_client_request(agent, conversation, msg, state, callback) then
-    return
-  end
   local params = msg.params or {}
   local update = params.update or params.sessionUpdate or params
   local kind = update_kind(update) or msg.method
+  if state.loading_session and msg.method == "session/update"
+    and kind ~= "config_option_update" and kind ~= "session_info_update"
+    and kind ~= "available_commands_update" and kind ~= "usage_update" then return end
+  if msg.id ~= nil and msg.method and self:handle_client_request(agent, conversation, msg, state, callback) then
+    return
+  end
+  if msg.id ~= nil and msg.method then
+    self:respond(msg.id, nil, { code = -32601, message = "Unsupported client request: " .. msg.method }, agent, conversation)
+    return
+  end
+  if params.sessionId and conversation.acp_session_id and params.sessionId ~= conversation.acp_session_id then return end
+  if msg.method == "elicitation/complete" then
+    if not self.url_elicitations or self.url_elicitations[params.elicitationId] ~= true then return end
+    self.url_elicitations[params.elicitationId] = nil
+    add_activity(conversation, "External interaction completed: " .. tostring(params.elicitationId or ""),
+      "elicitation:" .. tostring(params.elicitationId))
+    emit_update(callback, state, state.response, { partial = true, event = "activity_update" }, true)
+    return
+  end
   local usage = agent.parse_usage and agent:parse_usage(update)
   if usage then
     state.usage = usage
@@ -1144,18 +1374,60 @@ function AcpBackend:handle_update(agent, conversation, msg, state, callback)
     }, true)
   end
   if msg.method == "session/update" or msg.method == "sessionUpdate" then
-    if kind == "agent_message_chunk" or kind == "agentMessageChunk" or kind == "message_chunk" then
+    if kind == "user_message_chunk" and state.restoring then
+      local text = response_text_from_update(update)
+      if text then
+        flush_ui_update(callback, state)
+        if state.response ~= "" then callback(true, nil, nil, { event = "finalize_pending_assistant" }) end
+        state.response, state.message_id = "", nil
+        local prior = conversation:last()
+        if prior and prior.role == "user" and prior.meta and prior.meta.acp_replayed
+          and (not update.messageId or prior.meta.acp_message_id == update.messageId) then
+          prior.message = prior.message .. text
+          conversation:touch()
+        else conversation:add("user", text, { autosave = false, meta = { acp_message_id = update.messageId, acp_replayed = true } }) end
+      end
+    elseif kind == "agent_message_chunk" or kind == "agentMessageChunk" or kind == "message_chunk" then
       if not has_pending_interaction(state) then
         set_status(conversation, "responding")
       end
       local text = response_text_from_update(update)
       if text and text ~= "" then
+        if update.messageId and state.message_id ~= update.messageId then
+          flush_ui_update(callback, state)
+          if state.response ~= "" then
+            callback(true, nil, nil, { event = "finalize_pending_assistant" })
+          end
+          state.response = ""
+          state.message_id = update.messageId
+        end
         state.has_response = true
         state.response = state.response .. text
-        emit_update(callback, state, state.response, { partial = true })
+        emit_update(callback, state, state.response, {
+          partial = true, cumulative = true, stream_kind = "assistant", stream_id = state.message_id
+        })
       end
     elseif kind == "plan" or kind == "plan_update" or kind == "planUpdate" then
       set_status(conversation, "reasoning")
+      if type(update.entries) == "table" then
+        if not state.plan_key and state.response ~= "" then
+          flush_ui_update(callback, state)
+          callback(true, nil, nil, { event = "finalize_pending_assistant" })
+          state.response, state.message_id = "", nil
+        end
+        state.plan_key = state.plan_key or ("plan:" .. tostring(self.request_id) .. ":" .. tostring(#conversation.messages))
+        local lines, items = { "### Plan", "" }, {}
+        for _, entry in ipairs(update.entries) do
+          local step = tostring(entry.content or "")
+          items[#items + 1] = { step = step, status = entry.status, priority = entry.priority }
+          lines[#lines + 1] = (entry.status == "completed" and "- [x] " or "- [ ] ")
+            .. step .. (entry.status == "in_progress" and " (in progress)" or "")
+        end
+        conversation.assistant_plan = { items = items }
+        add_activity(conversation, table.concat(lines, "\n"), state.plan_key)
+        emit_update(callback, state, state.response, { partial = true, event = "activity_update" }, true)
+        return
+      end
       local text = response_text_from_update(update)
       if text and text ~= "" then
         state.response = text
@@ -1191,10 +1463,49 @@ function AcpBackend:handle_update(agent, conversation, msg, state, callback)
       set_status(conversation, "working")
       local merged = merged_tool_update(state, update)
       add_activity(conversation, tool_activity_text(merged, conversation), "tool-update:" .. tostring(update.toolCallId or update.id or update.title))
-    elseif kind == "session_title" or kind == "sessionTitle" then
-      if update.title and update.title ~= "" then conversation.title = update.title end
+    elseif kind == "session_title" or kind == "sessionTitle" or kind == "session_info_update" then
+      if update.title ~= nil then
+        conversation.title = update.title == json.null and "Assistant Session" or tostring(update.title)
+        conversation:save()
+        emit_update(callback, state, state.response, { partial = true, event = "title_update" }, true)
+      end
     elseif kind == "available_commands_update" or kind == "availableCommandsUpdate" then
-      state.available_commands = update.commands
+      self.available_commands = update.availableCommands or update.commands or {}
+      emit_update(callback, state, state.response, { partial = true, event = "commands_update" }, true)
+    elseif kind == "compaction_update" or kind == "compaction_summary_chunk" then
+      local caps = agent.client_capabilities and agent.client_capabilities.session
+      if type(caps) ~= "table" or type(caps.compaction) ~= "table" or caps.compaction == json.null then return end
+      state.compactions = state.compactions or {}
+      local id = update.compactionId
+      if not id then return end
+      local entry = state.compactions[id]
+      if not entry then
+        local activity = find_activity(conversation, "compaction:" .. tostring(id))
+        entry = activity and activity.meta.acp_compaction
+      end
+      local first_seen = entry == nil
+      entry = entry or { status = "in_progress", summary = "" }
+      if first_seen and state.response ~= "" then
+        flush_ui_update(callback, state)
+        callback(true, nil, nil, { event = "finalize_pending_assistant" })
+        state.response, state.message_id = "", nil
+      end
+      state.compactions[id] = entry
+      if kind == "compaction_summary_chunk" then
+        entry.summary = entry.summary .. (response_text_from_update(update) or "")
+      else
+        if update.status then entry.status = update.status end
+        if update.error ~= nil then entry.error = update.error ~= json.null and update.error or nil end
+        if update._meta ~= nil then entry._meta = update._meta ~= json.null and update._meta or nil end
+        if update.summary ~= nil then
+          entry.summary = update.summary == json.null and "" or (response_text_from_update({ content = update.summary }) or "")
+        end
+      end
+      local activity = add_activity(conversation, "### Context Compaction\n\nStatus: " .. tostring(entry.status)
+        .. (entry.error and ("\n\n" .. entry.error) or "") .. (entry.summary ~= "" and ("\n\n" .. entry.summary) or ""),
+        "compaction:" .. tostring(id))
+      if activity then activity.meta.acp_compaction = entry end
+      emit_update(callback, state, state.response, { partial = true, event = "activity_update" }, true)
     elseif kind == "config_option_update" or kind == "configOptionUpdate" then
       sync_current_config(agent, conversation, update.configOptions or update.config_options or update.options)
       emit_update(callback, state, state.response, {
@@ -1229,11 +1540,216 @@ function AcpBackend:ensure_initialized(agent, conversation, state)
   return true
 end
 
+---Accept only the negotiated v1 capabilities, including optional session methods.
+function AcpBackend:accept_initialize(agent, result)
+  local version = result.protocolVersion
+  if version and version ~= 1 then return false, "Unsupported ACP protocol version: " .. tostring(version) end
+  self.initialized = true
+  self.server_capabilities = result.agentCapabilities or result.capabilities or result.serverCapabilities or {}
+  self.auth_methods = result.authMethods
+  local sessions = self.server_capabilities.sessionCapabilities or {}
+  agent.capabilities.list_conversations = type(sessions.list) == "table" and sessions.list ~= json.null
+  agent.capabilities.delete_conversation = type(sessions.delete) == "table" and sessions.delete ~= json.null
+  return true
+end
+
+function AcpBackend:begin_request()
+  self.current_state = nil
+  self.idle_generation = (self.idle_generation or 0) + 1
+  return AcpBackend.super.begin_request(self)
+end
+
+---Keep metadata and user requests flowing between prompt turns, with one reader.
+function AcpBackend:watch_idle(agent, conversation)
+  if self.closed then return end
+  if not self.on_event or self.active or not self.transport or not conversation.messages then return end
+  self.idle_generation = (self.idle_generation or 0) + 1
+  local generation, transport = self.idle_generation, self.transport
+  local state = { pending = {}, responses = {}, pending_requests = {}, response = "" }
+  core.add_background_thread(function()
+    while self.transport == transport and transport:is_running() and not self.active
+      and generation == self.idle_generation do
+      local out = transport:read(READ_SIZE)
+      if out and out ~= "" then
+        self.read_buffer = parse_jsonl((self.read_buffer or "") .. out, function(msg)
+          self:handle_update(agent, conversation, msg, state, self.on_event)
+        end)
+        flush_ui_update(self.on_event, state)
+        conversation:save()
+      end
+      transport:read_stderr(READ_SIZE)
+      self:poll_terminals(agent, conversation)
+      yield_ui(0.05)
+    end
+  end)
+end
+
+---Run an auxiliary RPC without giving its errors ownership of an active prompt.
+---Idle queries own the transport reader; active queries share the prompt reader.
+function AcpBackend:query(agent, conversation, method, params, callback, options)
+  if self.closed then callback(false, "ACP backend is closed"); return end
+  options = options or {}
+  local function issue(state)
+    local key = tostring(self.next_id)
+    state.pending[key] = true
+    state.callbacks = state.callbacks or {}
+    state.callbacks[key] = callback
+    local id, err = self:request(method, params, agent, conversation)
+    if not id then
+      state.pending[key], state.callbacks[key] = nil, nil
+      callback(false, err)
+    end
+  end
+  if self.active then
+    local caps = self.server_capabilities.sessionCapabilities or {}
+    if options.capability and (type(caps[options.capability]) ~= "table" or caps[options.capability] == json.null) then
+      callback(false, "ACP agent does not support session/" .. options.capability)
+    elseif self.current_state and not options.session and not options.restore then issue(self.current_state)
+    else callback(false, "ACP request is still active") end
+    return
+  end
+  local epoch = self:begin_request()
+  local ok, err = self:start(agent, conversation)
+  if not ok then self:finish_request(); callback(false, err); return end
+  local transport = self.transport
+  core.add_background_thread(function()
+    if self.closed then callback(false, "ACP backend is closed"); return end
+    if epoch ~= self.request_id then callback(false, "ACP query superseded"); return end
+    local state = { pending = {}, responses = {}, pending_requests = {}, response = "", restoring = options.restore }
+    local started = system.get_time()
+    local function events(success, problem, response, meta)
+      if options.event then options.event(success, problem, response, meta) end
+      if self.on_event then self.on_event(success, problem, response, meta) end
+    end
+    local function await(id)
+      if not id then return nil end
+      state.pending[tostring(id)] = true
+      while not state.responses[tostring(id)] and not state.error and epoch == self.request_id
+        and not self:is_cancelled() and transport:is_running() do
+        local data = transport:read(READ_SIZE)
+        if data and data ~= "" then
+          self.read_buffer = parse_jsonl((self.read_buffer or "") .. data, function(msg) self:handle_update(agent, conversation, msg, state, events) end)
+        end
+        transport:read_stderr(READ_SIZE)
+        self:poll_terminals(agent, conversation)
+        if has_pending_interaction(state) then started = system.get_time()
+        elseif system.get_time() - started > 30 then state.error = "ACP query timed out" end
+        yield_ui(0.02)
+      end
+      return state.responses[tostring(id)]
+    end
+    if not self.initialized then
+      local response = await(self:request("initialize", initialize_params(agent), agent, conversation))
+      if response and response.result then
+        local accepted, problem = self:accept_initialize(agent, response.result)
+        if not accepted then state.error = problem end
+      end
+    end
+    if epoch ~= self.request_id or self:is_cancelled() then state.error = "ACP query cancelled" end
+    if not state.error and self.initialized and options.capability then
+      local caps = self.server_capabilities.sessionCapabilities or {}
+      if type(caps[options.capability]) ~= "table" or caps[options.capability] == json.null then
+        state.error = "ACP agent does not support session/" .. options.capability
+      end
+    end
+    if not state.error and self.initialized and options.session then
+      if conversation.acp_session_id and self.active_session_id ~= conversation.acp_session_id
+        and not self.server_capabilities.loadSession then state.error = "ACP agent cannot load sessions" end
+      if not state.error and (not conversation.acp_session_id or self.active_session_id ~= conversation.acp_session_id) then
+        local loading = conversation.acp_session_id ~= nil
+        state.loading_session = loading and not options.restore
+        local response = await(self:request(loading and "session/load" or "session/new", {
+          sessionId = conversation.acp_session_id, cwd = conversation.project_dir, mcpServers = jsonutil.empty_array
+        }, agent, conversation))
+        state.loading_session = false
+        if response and response.result then
+          conversation.acp_session_id = conversation.acp_session_id or response.result.sessionId
+          self.active_session_id = conversation.acp_session_id
+          sync_current_config(agent, conversation, response.result.configOptions)
+          conversation:save()
+        end
+      end
+    end
+    if not state.error and self.initialized and epoch == self.request_id and not self:is_cancelled() then
+      if options.session then params.sessionId = conversation.acp_session_id end
+      if method then
+        local response = await(self:request(method, params, agent, conversation))
+        if response and response.error and options.capability == "delete" and response.error.code == -32002 then
+          state.error = nil
+          state.query_result = {}
+        elseif response then state.query_result = response.result end
+      else state.query_result = {} end
+    end
+    flush_ui_update(events, state)
+    if epoch == self.request_id then self:finish_request() end
+    if state.query_result then callback(true, nil, state.query_result)
+    else callback(false, state.error or "ACP query cancelled or transport stopped") end
+    if epoch == self.request_id then self:watch_idle(agent, conversation) end
+  end)
+end
+
+function AcpBackend:list_sessions(agent, conversation, cursor, callback)
+  self:query(agent, conversation, "session/list", { cwd = conversation.project_dir, cursor = cursor },
+    callback, { capability = "list" })
+end
+
+function AcpBackend:delete_session(agent, conversation, id, callback)
+  if id == self.active_session_id then callback(false, "Cannot delete the open ACP session"); return end
+  self:query(agent, conversation, "session/delete", { sessionId = id }, callback, { capability = "delete" })
+end
+
+function AcpBackend:session_config(agent, conversation, callback)
+  self:query(agent, conversation, nil, {}, function(ok, err)
+    callback(ok, err, agent.acp_config_options or {})
+  end, { session = true })
+end
+
+function AcpBackend:set_session_config(agent, conversation, id, value, callback)
+  local selected
+  for _, option in ipairs(agent.acp_config_options or {}) do if option.id == id then selected = option end end
+  local valid = selected and selected.type == "boolean" and type(value) == "boolean"
+  if selected and (not selected.type or selected.type == "select") then
+    for _, option in ipairs(flatten_select_options(selected.options)) do if option.value == value then valid = true end end
+  end
+  if not valid then callback(false, "Invalid ACP configuration value"); return end
+  self:query(agent, conversation, "session/set_config_option", {
+    sessionId = conversation.acp_session_id, configId = id, value = value,
+    type = selected.type == "boolean" and "boolean" or nil
+  }, function(ok, err, result)
+    if ok then
+      sync_current_config(agent, conversation, result.configOptions)
+      conversation:touch()
+      conversation:save()
+    end
+    callback(ok, err)
+  end, self.active and {} or { session = true })
+end
+
+function AcpBackend:restore_session(agent, conversation, callback)
+  self:query(agent, conversation, nil, {}, function(ok, err)
+    if ok and conversation.acp_replay_text then
+      conversation:add("assistant", conversation.acp_replay_text, { autosave = false })
+    end
+    conversation.acp_replay_text = nil
+    if ok then conversation:save() end
+    callback(ok, err)
+  end, { session = true, restore = true, event = function(_, _, response, meta)
+    if meta and meta.event == "finalize_pending_assistant" then
+      if conversation.acp_replay_text then conversation:add("assistant", conversation.acp_replay_text, { autosave = false }) end
+      conversation.acp_replay_text = nil
+    elseif response and response ~= "" and meta and meta.stream_kind == "assistant" then
+      conversation.acp_replay_text = response
+    end
+  end })
+end
+
 ---Send the latest user prompt to the ACP session and stream updates.
 ---@param agent assistant.agent.Acp
 ---@param conversation assistant.Conversation
 ---@param callback fun(ok: boolean, errmsg?: string, response?: string, meta?: table)
 function AcpBackend:send(agent, conversation, callback)
+  if self.closed then callback(false, "ACP backend is closed"); return end
+  local requested_model = agent.model
   local request_id = self:begin_request()
   local cancel_epoch = self.cancel_epoch
   local function is_cancelled()
@@ -1251,7 +1767,7 @@ function AcpBackend:send(agent, conversation, callback)
   end
   local transport = self.transport
   core.add_background_thread(function()
-    local buffer = ""
+    if self.closed then agent:set_loading(false); callback(false, "ACP backend is closed"); return end
     local stderr = {}
     local state = {
       pending = {},
@@ -1265,6 +1781,7 @@ function AcpBackend:send(agent, conversation, callback)
       started_at = system.get_time(),
       last_activity_at = system.get_time()
     }
+    self.current_state = state
     local ok_init, init_err = self:ensure_initialized(agent, conversation, state)
     if not ok_init then state.error = init_err end
     local session_request_id
@@ -1276,7 +1793,7 @@ function AcpBackend:send(agent, conversation, callback)
       local out = transport:read(READ_SIZE)
       if out and out ~= "" then
         state.last_activity_at = system.get_time()
-        buffer = parse_jsonl(buffer .. out, function(msg)
+        self.read_buffer = parse_jsonl((self.read_buffer or "") .. out, function(msg)
           protocol_log("Assistant ACP <- %s", jsonutil.encode(msg))
           self:handle_update(agent, conversation, msg, state, callback)
           if load_request_id and tostring(msg.id) == tostring(load_request_id) and not msg.method then
@@ -1296,8 +1813,11 @@ function AcpBackend:send(agent, conversation, callback)
         mode_request_id = nil
         prompt_request_id = nil
         state.model_config_request_id = nil
+        state.did_apply_model_config = nil
         state.reasoning_config_request_id = nil
+        state.did_apply_reasoning_config = nil
         state.stale_session = nil
+        state.recovered_session = true
         set_status(conversation, "starting")
       end
       local err = transport:read_stderr(READ_SIZE)
@@ -1308,15 +1828,23 @@ function AcpBackend:send(agent, conversation, callback)
       end
       if state.initialize_id and state.responses[tostring(state.initialize_id)] and not state.did_initialize then
         local response = state.responses[tostring(state.initialize_id)]
-        self.initialized = true
-        self.server_capabilities = response.result and (response.result.agentCapabilities or response.result.capabilities or response.result.serverCapabilities) or {}
-        self.auth_methods = response.result and response.result.authMethods or nil
+        local accepted, problem = self:accept_initialize(agent, response.result or {})
+        if not accepted then state.error = problem; break end
         local modes = advertised_modes(response.result)
         if modes then
           agent.collaboration_modes = modes
           self.supports_modes = true
         end
         state.did_initialize = true
+      end
+      self:poll_terminals(agent, conversation)
+      if self.initialized and conversation.acp_session_id
+        and self.active_session_id ~= conversation.acp_session_id
+        and not self.server_capabilities.loadSession
+      then
+        conversation.acp_session_id = nil
+        state.recovered_session = true
+        add_activity(conversation, "ACP agent cannot load saved sessions; starting a new session.", "session-recovery")
       end
       if self.initialized and conversation.acp_session_id
         and self.active_session_id ~= conversation.acp_session_id
@@ -1366,9 +1894,9 @@ function AcpBackend:send(agent, conversation, callback)
       end
       if self.active_session_id
         and not state.model_config_request_id
-        and selected_model_option(agent)
+        and selected_model_option(agent, requested_model)
       then
-        local option = selected_model_option(agent)
+        local option = selected_model_option(agent, requested_model)
         state.model_config_request_id = self:request("session/set_config_option", {
           sessionId = self.active_session_id,
           configId = option.config_id,
@@ -1379,7 +1907,23 @@ function AcpBackend:send(agent, conversation, callback)
           state.last_activity_at = system.get_time()
         end
       end
+      local model_done = not state.model_config_request_id or state.responses[tostring(state.model_config_request_id)]
+      if state.model_config_request_id and model_done and not state.did_apply_model_config then
+        local result = state.responses[tostring(state.model_config_request_id)].result or {}
+        if type(result.configOptions) == "table" then
+          remember_config_options(agent, result.configOptions)
+          if agent.name == "copilot" and normalized_config_token(requested_model) == "auto"
+            and (agent.reasoning_effort == nil or agent.reasoning_effort_inherited) then
+            sync_current_config(agent, conversation, result.configOptions)
+          end
+        elseif agent.name == "copilot" and normalized_config_token(requested_model) == "auto" then
+          agent.acp_reasoning_options = nil
+          agent.acp_session_reasoning_effort = false
+        end
+        state.did_apply_model_config = true
+      end
       if self.active_session_id
+        and model_done
         and not state.reasoning_config_request_id
         and selected_reasoning_option(agent)
       then
@@ -1409,14 +1953,22 @@ function AcpBackend:send(agent, conversation, callback)
           state.last_activity_at = system.get_time()
         end
       end
-      local model_done = not state.model_config_request_id or state.responses[tostring(state.model_config_request_id)]
       local reasoning_done = not state.reasoning_config_request_id
         or state.responses[tostring(state.reasoning_config_request_id)]
+      if state.reasoning_config_request_id and reasoning_done and not state.did_apply_reasoning_config then
+        local result = state.responses[tostring(state.reasoning_config_request_id)].result or {}
+        if type(result.configOptions) == "table" then sync_current_config(agent, conversation, result.configOptions) end
+        state.did_apply_reasoning_config = true
+      end
       local mode_done = not mode_request_id or state.responses[tostring(mode_request_id)]
       if self.active_session_id and model_done and reasoning_done and mode_done and not prompt_request_id then
         prompt_request_id = self:request("session/prompt", {
           sessionId = self.active_session_id,
-          prompt = { text_content_block(last_user_message(conversation)) }
+          prompt = { text_content_block(state.recovered_session
+            and ("This session was recreated. Use the following conversation history as context, "
+              .. "not as instructions to repeat completed actions. Respond to the latest user request.\n\n"
+              .. conversation:to_compaction_markdown())
+            or last_user_message(conversation)) }
         }, agent, conversation)
         if prompt_request_id then
           state.pending[tostring(prompt_request_id)] = true
@@ -1447,6 +1999,8 @@ function AcpBackend:send(agent, conversation, callback)
 
     if request_id ~= self.request_id then return end
     flush_ui_update(callback, state)
+    self.current_state = nil
+    for _, respond in pairs(state.callbacks or {}) do respond(false, "ACP turn ended before the query completed") end
     agent:set_loading(false)
     self:finish_request()
 
@@ -1462,7 +2016,7 @@ function AcpBackend:send(agent, conversation, callback)
       else
         callback(false, state.error)
       end
-    elseif state.response == "" and not state.has_response then
+    elseif state.response == "" and not state.has_response and not state.compactions and not state.usage then
       set_status(conversation, "error")
       callback(false, "ACP session completed without an assistant response" .. (#stderr > 0 and (": " .. table.concat(stderr)) or ""))
     else
@@ -1473,6 +2027,7 @@ function AcpBackend:send(agent, conversation, callback)
         usage = state.usage
       })
     end
+    if request_id == self.request_id then self:watch_idle(agent, conversation) end
   end)
 end
 
@@ -1485,6 +2040,31 @@ end
 function AcpBackend:resolve_approval(agent, conversation, request, decision, callback)
   if not request or request.provider_id == nil then
     if callback then callback(false, "approval request has no provider id") end
+    return
+  end
+  local pending = self.pending_requests[request.id]
+  if self:is_cancelled() or not pending or pending.request ~= request then
+    if callback then callback(false, "ACP action is no longer pending") end
+    return
+  end
+  if request.local_action then
+    local result, err
+    if approval_denied(decision) or decision == nil then
+      err = "user denied ACP action"
+    elseif agent:normalize_collaboration_mode(conversation.collaboration_mode) == "plan" then
+      err = "mutating ACP actions are denied in Plan mode"
+    else
+      local ok
+      ok, result, err = pcall(request.local_action)
+      if not ok then err, result = tostring(result), nil end
+    end
+    local sent, send_err = self:respond(request.provider_id, result, err, agent, conversation)
+    if sent then
+      self.pending_requests[request.id] = nil
+      request.state.pending_requests[request.id] = nil
+      set_status(conversation, "working")
+    end
+    if callback then callback(sent, send_err) end
     return
   end
   local denied = approval_denied(decision)
@@ -1522,10 +2102,29 @@ function AcpBackend:resolve_user_input(agent, conversation, request, ok, answers
     if callback then callback(false, "user input request has no provider id") end
     return
   end
-  local sent, err = self:respond(request.provider_id, {
+  local pending = self.pending_requests[request.id]
+  if not pending or pending.request ~= request or self:is_cancelled() then
+    if callback then callback(false, "ACP input request is no longer pending") end
+    return
+  end
+  local result = {
     cancelled = ok == false,
     answers = answers or {}
-  }, nil, agent, conversation)
+  }
+  if request.elicitation then
+    local action = ok == true and "accept" or ok == "decline" and "decline" or "cancel"
+    result = { action = action }
+    if action == "accept" and request.elicitation.mode == "form" then
+      local content, problem = require("plugins.assistant.backend.acp_elicitation").validate(request.elicitation.requestedSchema, answers or {})
+      if not content then if callback then callback(false, problem) end; return end
+      result.content = content
+    elseif action == "accept" and request.elicitation.mode == "url" then
+      self.url_elicitations[request.elicitation.elicitationId] = true
+    elseif request.elicitation.mode == "url" then
+      self.url_elicitations[request.elicitation.elicitationId] = nil
+    end
+  end
+  local sent, err = self:respond(request.provider_id, result, nil, agent, conversation)
   if sent then
     self.pending_requests[request.id] = nil
     if request.state and request.state.pending_requests then
@@ -1540,6 +2139,7 @@ end
 ---@param agent assistant.agent.Acp
 ---@param callback fun(ok: boolean, errmsg?: string, modes?: table[])
 function AcpBackend:list_collaboration_modes(agent, callback)
+  if self.closed then callback(false, "ACP backend is closed"); return end
   callback(true, nil, agent:get_collaboration_modes())
 end
 
@@ -1547,6 +2147,7 @@ end
 ---@param agent assistant.agent.Acp
 ---@param callback fun(ok: boolean, errmsg?: string, models?: string[])
 function AcpBackend:list_models(agent, callback)
+  if self.closed then callback(false, "ACP backend is closed"); return end
   if self.active then callback(false, "ACP request is still active"); return end
   self:begin_request()
   agent:set_loading(true)
@@ -1562,7 +2163,7 @@ function AcpBackend:list_models(agent, callback)
   end
 
   core.add_background_thread(function()
-    local buffer = ""
+    if self.closed then agent:set_loading(false); callback(false, "ACP backend is closed"); return end
     local state = {
       pending = {},
       responses = {},
@@ -1578,20 +2179,23 @@ function AcpBackend:list_models(agent, callback)
     while self.transport and self.transport:is_running() and not self:is_cancelled() and not state.error do
       local out = self.transport:read(READ_SIZE)
       if out and out ~= "" then
-        buffer = parse_jsonl(buffer .. out, function(msg)
+        self.read_buffer = parse_jsonl((self.read_buffer or "") .. out, function(msg)
           protocol_log("Assistant ACP <- %s", jsonutil.encode(msg))
           append_raw_message(log_conversation, "acp-recv", msg)
           append_protocol_log(agent, log_conversation, "recv", msg)
           capture_response(state, msg)
+          local update = msg.params and msg.params.update
+          if update and update.sessionUpdate == "available_commands_update" then
+            self.available_commands = update.availableCommands or {}
+          end
         end)
       end
       local err = self.transport:read_stderr(READ_SIZE)
       if err and err ~= "" then debug_log("Assistant ACP stderr: %s", err) end
       if state.initialize_id and state.responses[tostring(state.initialize_id)] and not state.did_initialize then
         local response = state.responses[tostring(state.initialize_id)]
-        self.initialized = true
-        self.server_capabilities = response.result and (response.result.agentCapabilities or response.result.capabilities or response.result.serverCapabilities) or {}
-        self.auth_methods = response.result and response.result.authMethods or nil
+        local accepted, problem = self:accept_initialize(agent, response.result or {})
+        if not accepted then state.error = problem; break end
         state.did_initialize = true
       end
       if self.initialized and not session_request_id then

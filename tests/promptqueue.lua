@@ -7,6 +7,12 @@ local RootView = require "core.rootview"
 local PromptView = require "plugins.assistant.promptview"
 local Conversation = require "plugins.assistant.conversation"
 local Ollama = require "plugins.assistant.agent.ollama"
+local Anthropic = require "plugins.assistant.agent.anthropic"
+local HttpBackend = require "plugins.assistant.backend.http"
+local AnthropicBackend = require "plugins.assistant.backend.anthropic"
+local http = require "core.http"
+local json = require "core.json"
+local config = require "core.config"
 dofile("init.lua")
 
 local function wait_until(predicate)
@@ -46,6 +52,9 @@ end
 
 test.describe("assistant prompt queue", function()
   test.before_each(function(context)
+    context.http_post, context.http_request = http.post, http.request
+    context.fetch_model_metadata = config.plugins.assistant.fetch_model_metadata
+    config.plugins.assistant.fetch_model_metadata = false
     context.root, context.active = core.root_view, core.active_view
     context.last, context.next = core.last_active_view, core.next_active_view
     context.project = assistant_test_temp_path("prompt-queue")
@@ -56,6 +65,8 @@ test.describe("assistant prompt queue", function()
     core.active_view = core.root_view.root_node.active_view
   end)
   test.after_each(function(context)
+    http.post, http.request = context.http_post, context.http_request
+    config.plugins.assistant.fetch_model_metadata = context.fetch_model_metadata
     if context.view then context.view.closed = true end
     if core.root_view.cancel_mouse_capture then core.root_view:cancel_mouse_capture() end
     core.root_view, core.active_view = context.root, context.active
@@ -96,6 +107,205 @@ test.describe("assistant prompt queue", function()
     wait_until(function() return #calls == 2 end)
     test.equal(calls[2], "second")
   end)
+
+  test.test("safe boundaries preserve paused input and ignore stale callbacks", function(context)
+    local view, calls, callbacks = make_view(context)
+    context.view = view
+    submit(view, "first")
+    submit(view, "second")
+    view.prompt_queue_paused = true
+    callbacks[1](true, nil, nil, { event = "tool_batch_complete" })
+    test.same(view.prompt_queue, { "second" })
+    view:cancel()
+    view.prompt_queue_paused = false
+    callbacks[1](true, nil, nil, { event = "tool_batch_complete" })
+    test.same(view.prompt_queue, { "second" })
+    test.equal(#calls, 1)
+  end)
+
+  for _, accepted in ipairs({ true, false }) do
+    test.test("native steering preserves queue ownership until "
+      .. (accepted and "acknowledged" or "rejected"), function(context)
+      local view, _, callbacks = make_view(context)
+      context.view = view
+      local acknowledge, submitted
+      view.backend.steer = function(_, _, _, texts, callback)
+        submitted, acknowledge = texts, callback
+        return true
+      end
+      submit(view, "first")
+      submit(view, "second")
+      test.same(submitted, { "second" })
+      test.same(view.prompt_queue, { "second" })
+      test.equal(view:remove_queued_prompt(1), false)
+      test.equal(view:edit_queued_prompt(1), false)
+      submit(view, "third")
+      acknowledge(accepted)
+      test.same(view.prompt_queue, accepted and { "third" } or { "second", "third" })
+      callbacks[1](true, nil, "done", { done = true })
+    end)
+  end
+
+  test.test("cancelling native steering keeps its input and ignores late acknowledgement", function(context)
+    local view = make_view(context)
+    context.view = view
+    local acknowledge
+    view.backend.steer = function(_, _, _, _, callback)
+      acknowledge = callback
+      return true
+    end
+    submit(view, "first")
+    submit(view, "second")
+    view:cancel()
+    acknowledge(true)
+    test.same(view.prompt_queue, { "second" })
+    test.equal(view.prompt_queue_paused, true)
+  end)
+
+  test.test("empty safe boundaries do not add continuation messages", function(context)
+    local view, _, callbacks = make_view(context)
+    context.view = view
+    submit(view, "first")
+    local count = #view.conversation.messages
+    callbacks[1](true, nil, nil, { event = "tool_batch_complete" })
+    test.equal(#view.conversation.messages, count)
+  end)
+
+  test.test("delivered input remains in history if the following request fails", function(context)
+    local view, _, callbacks = make_view(context)
+    context.view = view
+    submit(view, "first")
+    submit(view, "second")
+    callbacks[1](true, nil, nil, { event = "tool_batch_complete" })
+    callbacks[1](false, "request failed")
+    test.same(view.prompt_queue, {})
+    local delivered = 0
+    for _, message in ipairs(view.conversation.messages) do
+      if message.role == "user" and message.message == "second" then
+        delivered = delivered + 1
+      end
+    end
+    test.equal(delivered, 1)
+  end)
+
+  test.test("safe boundaries do not deliver input with unresolved tools", function(context)
+    local view, _, callbacks = make_view(context)
+    context.view = view
+    submit(view, "first")
+    submit(view, "second")
+    view.conversation:add("tool_call", "pending", {
+      meta = { call = { id = "pending", name = "read" } }, autosave = false
+    })
+    callbacks[1](true, nil, nil, { event = "tool_batch_complete" })
+    test.same(view.prompt_queue, { "second" })
+  end)
+
+  for _, family in ipairs({ "http", "anthropic" }) do
+    for _, streaming in ipairs({ false, true }) do
+      test.test(family .. " delivers queued prompts after the complete tool batch (stream="
+        .. tostring(streaming) .. ")", function(context)
+        local agent = family == "http" and Ollama({ stream = streaming })
+          or Anthropic({ stream = streaming })
+        local backend = family == "http" and HttpBackend() or AnthropicBackend()
+        local executed, requests, second_payload = 0, 0
+        local view
+        agent.tool_requires_approval = function() return false end
+        agent:register_tool("read", {
+          params = { { name = "path", type = "string" } },
+          callback = function(path)
+            executed = executed + 1
+            test.equal(path, tostring(executed))
+            test.same(view.prompt_queue, { "new direction", "also test it" })
+            return "result " .. path
+          end
+        })
+        view = PromptView({ agent = agent, backend = backend,
+          conversation = Conversation(agent, context.project) })
+        context.view = view
+        view.conversation.title = "Queue Test"
+        core.root_view.root_node:add_view(view)
+        local function respond(options)
+          requests = requests + 1
+          if requests == 1 then
+            submit(view, "new direction")
+            submit(view, "also test it")
+            view.prompt_doc:insert(1, 1, "unsent draft")
+          else
+            second_payload = json.decode(options.body)
+          end
+          local calls, blocks = {}, {}
+          for i = 1, 2 do
+            calls[i] = { id = "call_" .. i, type = "function",
+              ["function"] = { name = "read", arguments = json.encode({ path = tostring(i) }) } }
+            blocks[i] = { type = "tool_use", id = "call_" .. i,
+              name = "read", input = { path = tostring(i) } }
+          end
+          if not streaming then
+            local result = family == "http"
+              and { choices = { { message = requests == 1
+                and { content = "", tool_calls = calls } or { content = "done" } } } }
+              or { role = "assistant", content = requests == 1 and blocks
+                or { { type = "text", text = "done" } },
+                stop_reason = requests == 1 and "tool_use" or "end_turn" }
+            options.on_done(true, nil, result, { status = 200 })
+          else
+            options.on_header({ status = 200 })
+            local function emit(name, data)
+              options.on_chunk((name and "event: " .. name .. "\n" or "")
+                .. "data: " .. json.encode(data) .. "\n\n")
+            end
+            if family == "http" then
+              for i, call in ipairs(calls) do call.index = i - 1 end
+              emit(nil, { choices = { { delta = requests == 1
+                and { tool_calls = calls } or { content = "done" },
+                finish_reason = requests == 1 and "tool_calls" or "stop" } } })
+              options.on_chunk("data: [DONE]\n\n")
+            else
+              emit("message_start", { message = { role = "assistant", content = {} } })
+              if requests == 1 then
+                for i, block in ipairs(blocks) do
+                  emit("content_block_start", { index = i - 1, content_block = block })
+                  emit("content_block_delta", { index = i - 1,
+                    delta = { type = "input_json_delta", partial_json = json.encode(block.input) } })
+                  emit("content_block_stop", { index = i - 1 })
+                end
+              else
+                emit("content_block_start", { index = 0,
+                  content_block = { type = "text", text = "" } })
+                emit("content_block_delta", { index = 0,
+                  delta = { type = "text_delta", text = "done" } })
+                emit("content_block_stop", { index = 0 })
+              end
+              emit("message_delta", { delta = {
+                stop_reason = requests == 1 and "tool_use" or "end_turn" } })
+              emit("message_stop", {})
+            end
+            options.on_done(true, nil, nil, { status = 200 })
+          end
+        end
+        http.post = function(_, _, _, options) respond(options) end
+        http.request = function(_, _, options) respond(options) end
+        submit(view, "original task")
+        wait_until(function() return not view:has_active_prompt_turn() end)
+        test.equal(executed, 2)
+        test.equal(requests, 2)
+        test.same(view.prompt_queue, {})
+        local users = {}
+        for _, message in ipairs(view.conversation.messages) do
+          if message.role == "user" and not (message.meta and message.meta.provider_only) then
+            users[#users + 1] = message.message
+          end
+        end
+        test.same(users, { "original task", "new direction", "also test it" })
+        local encoded = json.encode(second_payload.messages)
+        test.equal(encoded:find("new direction", 1, true) ~= nil, true)
+        test.equal(encoded:find("Continue the task", 1, true) ~= nil, true)
+        test.equal(encoded:find("result 2", 1, true) < encoded:find("new direction", 1, true), true)
+        test.equal(view.conversation:to_markdown():find("Continue the task", 1, true), nil)
+        test.equal(view.prompt_doc:get_text(1, 1, math.huge, math.huge), "unsent draft")
+      end)
+    end
+  end
 
   test.test("provider failures pause pending work until explicitly resumed", function(context)
     local view, calls, callbacks = make_view(context)

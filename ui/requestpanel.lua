@@ -7,6 +7,7 @@ local Label = require "widget.label"
 local ListBox = require "widget.listbox"
 local TextBox = require "widget.textbox"
 local Button = require "widget.button"
+local CheckBox = require "widget.checkbox"
 
 ---An embedded, explicitly submitted assistant interaction.
 ---@class assistant.ui.RequestPanel : widget
@@ -25,6 +26,7 @@ function RequestPanel:new(parent)
   self.list = ListBox(self)
   self.list.border.width = 0
   self.list:add_column("Choice")
+  self.checkboxes = {}
   self.description = Label(self, "", true)
   self.input = TextBox(self, "", "Answer")
   self.input.textview.assistant_prompt_view = parent
@@ -49,6 +51,8 @@ end
 ---@param title string
 ---@param options table Choices, validation, body, and submit/cancel callbacks
 function RequestPanel:enter(title, options)
+  for _, checkbox in ipairs(self.checkboxes) do checkbox:destroy() end
+  self.checkboxes = {}
   self.options = options
   self.title:set_label(title)
   self.body:set_label(options.body or "")
@@ -56,12 +60,29 @@ function RequestPanel:enter(title, options)
   self.input:set_text("")
   self.input:set_password_mode(options.secret == true)
   self.choices = options.suggest and options.suggest("") or {}
+  for _, item in ipairs(options.checkboxes or {}) do
+    local checkbox = CheckBox(self, item.label)
+    checkbox.value = item.value
+    checkbox.request_panel = self
+    checkbox.assistant_prompt_view = self.assistant_prompt_view
+    checkbox:set_checked(item.checked == true)
+    self.checkboxes[#self.checkboxes + 1] = checkbox
+  end
   self.list:clear()
   for _, choice in ipairs(self.choices) do self.list:add_row({ style.text, choice.text }, choice) end
   self.allow_text = options.allow_text == true or #self.choices == 0
   if self.allow_text then self.input:show() else self.input:hide() end
   if #self.choices > 0 then self.list:show() else self.list:hide() end
   self:select(#self.choices > 0 and 1 or nil)
+  if options.default_text ~= nil and self.allow_text then
+    self.input:set_text(tostring(options.default_text))
+    if options.default_text ~= "" then self.list:set_selected(nil) end
+  end
+  if options.default_value ~= nil then
+    for index, choice in ipairs(self.choices) do
+      if choice.value == options.default_value then self:select(index); break end
+    end
+  end
   self.scroll.y, self.scroll.to.y = 0, 0
   self:show()
   self:focus()
@@ -87,7 +108,7 @@ function RequestPanel:select(index)
 end
 
 function RequestPanel:focus()
-  if self.allow_text and #self.choices == 0 then
+  if self.allow_text and (#self.choices == 0 or self.options.focus_text) then
     self:swap_active_child(self.input)
   else
     core.set_active_view(self)
@@ -101,6 +122,10 @@ function RequestPanel:dismiss()
 end
 
 function RequestPanel:move_selection(delta)
+  if core.active_view ~= self and core.active_view ~= self.input.textview and #self.checkboxes > 0 then
+    self:toggle_input(delta)
+    return
+  end
   if #self.choices == 0 then return end
   local index = math.max(1, math.min(#self.choices, (self.list:get_selected() or 1) + delta))
   self:select(index)
@@ -108,6 +133,13 @@ function RequestPanel:move_selection(delta)
 end
 
 function RequestPanel:toggle_input(direction)
+  if #self.checkboxes > 0 then
+    local index = 0
+    for i, checkbox in ipairs(self.checkboxes) do if core.active_view == checkbox then index = i end end
+    index = (index + (direction or 1)) % (#self.checkboxes + 1)
+    core.set_active_view(index == 0 and self or self.checkboxes[index])
+    return
+  end
   if not self.allow_text then
     if #self.choices > 0 then
       self:select(((self.list:get_selected() or 1) - 1 + (direction or 1)) % #self.choices + 1)
@@ -133,8 +165,12 @@ function RequestPanel:submit()
   if not self:is_visible() or not self.options then return false end
   local text = self.allow_text and self.input:get_text():match("^%s*(.-)%s*$") or ""
   local choice = text == "" and self.choices[self.list:get_selected() or 0] or nil
+  local selected = {}
+  for _, checkbox in ipairs(self.checkboxes) do
+    if checkbox:is_checked() then selected[#selected + 1] = checkbox.value end
+  end
   if choice then text = choice.text end
-  if self.options.validate and not self.options.validate(text, choice) then
+  if self.options.validate and not self.options.validate(text, choice, selected) then
     self.error_label:set_label("Choose an option or enter an answer.")
     self:schedule_update()
     return false
@@ -142,7 +178,7 @@ function RequestPanel:submit()
   local callback = self.options.submit
   self:hide()
   core.set_active_view(self.assistant_prompt_view.prompt)
-  callback(text, choice)
+  callback(text, choice, selected)
   return true
 end
 
@@ -150,7 +186,8 @@ end
 function RequestPanel:clear()
   self.options = nil
   self:hide()
-  if core.active_view == self or core.active_view == self.input.textview then
+  if core.active_view == self or core.active_view == self.input.textview
+    or core.active_view and core.active_view.request_panel == self then
     core.set_active_view(self.assistant_prompt_view.prompt)
   end
 end
@@ -180,6 +217,11 @@ function RequestPanel:layout()
     self.body:set_size(nil, math.min(height, 80 * SCALE))
     y = y + self.body:get_height() + gap
   else self.body:hide() end
+  for _, checkbox in ipairs(self.checkboxes) do
+    checkbox:set_position(p, y)
+    if checkbox.set_wrap_width then checkbox:set_wrap_width(width) else checkbox:set_size(width) end
+    y = y + checkbox:get_height() + gap
+  end
   if self.list:is_visible() then
     self.list:set_position(p, y)
     local row = self.list.rows[math.min(3, #self.choices)]
@@ -216,7 +258,8 @@ end
 command.add(function()
   local view = core.active_view
   local panel = view and view.request_panel
-  return panel and panel:is_visible() and (view == panel or view == panel.input.textview), panel
+  return panel and panel:is_visible() and (view == panel or view == panel.input.textview
+    or view.is and view:is(CheckBox)), panel
 end, {
   ["assistant-request:previous"] = function(panel) panel:move_selection(-1) end,
   ["assistant-request:next"] = function(panel) panel:move_selection(1) end,
@@ -224,6 +267,13 @@ end, {
   ["assistant-request:dismiss"] = function(panel) panel:dismiss() end,
   ["assistant-request:toggle-input"] = function(panel) panel:toggle_input() end,
   ["assistant-request:previous-input"] = function(panel) panel:toggle_input(-1) end
+})
+
+command.add(function()
+  local view = core.active_view
+  return view and view.is and view:is(CheckBox) and view.request_panel and view.request_panel:is_visible(), view
+end, {
+  ["assistant-request:toggle-check"] = function(checkbox) checkbox:set_checked(not checkbox:is_checked()) end
 })
 
 command.add(function()
@@ -235,6 +285,7 @@ end, {
 })
 
 keymap.add {
+  ["space"] = "assistant-request:toggle-check",
   ["up"] = "assistant-request:previous",
   ["down"] = "assistant-request:next",
   ["return"] = "assistant-request:submit",

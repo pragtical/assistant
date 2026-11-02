@@ -104,6 +104,25 @@ test.describe("assistant plugin init", function()
     )
   end)
 
+  test.it("closes temporary model-list backends on success, empty results and failure", function()
+    local get_backend = assistant.get_backend
+    local closes = 0
+    core.error = function() end
+    for _, reply in ipairs({ { true, nil, { "model" } }, { true, nil, {} }, { false, "failed" } }) do
+      assistant.get_backend = function()
+        return function()
+          return {
+            list_models = function(_, _, callback) callback(reply[1], reply[2], reply[3]) end,
+            close = function() closes = closes + 1 end
+          }
+        end
+      end
+      assistant.list_models("ollama")
+    end
+    assistant.get_backend = get_backend
+    test.equal(closes, 3)
+  end)
+
   test.it("binds ctrl+alt+u to insert file command", function()
     test.equal(
       has_value(keymap.get_bindings("assistant-conversation:insert-file"), "ctrl+alt+u"),
@@ -157,6 +176,27 @@ test.describe("assistant plugin init", function()
     test.equal(found_external, true)
   end)
 
+  test.it("does not open browser setup when saved settings are restored", function()
+    local option = find_option(config.plugins.assistant.config_spec, "Web Search Provider")
+    local old_ui, old_perform = settings.ui, command.perform
+    local opened = 0
+    local ok, err = pcall(function()
+      command.perform = function(name)
+        test.equal(name, "assistant:browser-search-setup")
+        opened = opened + 1
+        return true
+      end
+      settings.ui = nil
+      option.on_apply("browser")
+      test.equal(opened, 0)
+      settings.ui = {}
+      option.on_apply("browser")
+      test.equal(opened, 1)
+    end)
+    settings.ui, command.perform = old_ui, old_perform
+    assert(ok, err)
+  end)
+
   test.it("exposes per-agent settings as a subconfig", function()
     local option = find_option(config.plugins.assistant.config_spec, "Agent Settings")
 
@@ -170,11 +210,15 @@ test.describe("assistant plugin init", function()
     local openai = find_section(option.spec.sections, "OpenAI")
     local acp = find_section(option.spec.sections, "ACP")
     local deepseek_anthropic = find_section(option.spec.sections, "DeepSeek Anthropic")
+    local kimi = find_section(option.spec.sections, "Kimi")
 
     test.not_nil(ollama)
     test.not_nil(openai)
     test.not_nil(acp)
     test.not_nil(deepseek_anthropic)
+    test.not_nil(kimi)
+    test.equal(find_option(kimi.options, "Model").default, "kimi-k3.1-pro")
+    test.equal(find_option(kimi.options, "API Key Environment").path, "kimi.api_key_env")
     test.equal(find_option(ollama.options, "Model").path, "ollama.model")
     test.equal(find_option(ollama.options, "Base URL").path, "ollama.base_url")
     test.equal(find_option(openai.options, "API Key Environment").path, "openai.api_key_env")
@@ -187,7 +231,7 @@ test.describe("assistant plugin init", function()
 
     test.equal(spec.name, "Assistant Agent Settings")
     test.equal(spec.path_prefix, "agents")
-    test.equal(#spec.sections, 10)
+    test.equal(#spec.sections, 11)
     test.not_nil(find_section(spec.sections, "llama.cpp"))
     test.not_nil(find_section(spec.sections, "LM Studio"))
     test.not_nil(find_section(spec.sections, "GitHub Copilot"))
@@ -232,6 +276,17 @@ test.describe("assistant plugin init", function()
     test.equal(openai_view.agent.model, "configured-openai")
     test.equal(openai_view.agent.base_url, "https://example.invalid")
     test.equal(openai_view.agent.api_key_env, "ASSISTANT_TEST_KEY")
+  end)
+
+  test.it("starts configured Kimi conversations with the HTTP backend", function()
+    assistant.configure_agent("kimi", { api_key = "synthetic-key", reasoning_effort = "max" })
+    local view = assistant.start_conversation("kimi")
+    test.equal(view.agent.model, "kimi-k3.1-pro")
+    test.equal(view.backend.name, "http")
+    test.equal(view.agent:display_reasoning_effort(), "max")
+    test.equal(view.agent:get_headers().Authorization, "Bearer synthetic-key")
+    test.equal(view.conversation.options.context, 1048576)
+    view.closed = true
   end)
 
   test.it("ignores removed flat provider config keys", function()

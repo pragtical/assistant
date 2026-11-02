@@ -87,9 +87,9 @@ end
 
 ---Handle stop.
 function StdioTransport:stop()
-  if self.proc then
-    self.proc:kill()
-  end
+  if self.proc and self.proc:running() then self.proc:kill() end
+  self.proc = nil
+  self.startup_ok = false
 end
 
 return StdioTransport

@@ -24,7 +24,7 @@ function Acp:new(options)
     reports_context = true,
     compact = false,
     delete_conversation = false,
-    list_conversations = true,
+    list_conversations = false,
     rename_conversation = false,
     collaboration_modes = true,
     user_input_requests = true,
@@ -43,8 +43,16 @@ function Acp:new(options)
       readTextFile = true,
       writeTextFile = true
     },
-    terminal = true
+    terminal = true,
+    elicitation = { form = {}, url = {} },
+    session = { configOptions = { boolean = {} }, compaction = {} }
   }, options.client_capabilities or {})
+end
+
+---Display the provider's current reasoning state once session options are known.
+function Acp:display_reasoning_effort()
+  if self.acp_session_reasoning_effort ~= nil then return self.acp_session_reasoning_effort or nil end
+  return Acp.super.display_reasoning_effort(self)
 end
 
 ---Handle configure provider.
@@ -148,6 +156,9 @@ end
 ---@return table?
 function Acp:parse_usage(result)
   if type(result) ~= "table" then return nil end
+  if result.sessionUpdate == "usage_update" then
+    return { total_tokens = tonumber(result.used), context = tonumber(result.size), cost = result.cost }
+  end
   local usage = result.usage or result.tokenUsage or result.token_usage or result
   local context = result.modelContextWindow
     or result.model_context_window

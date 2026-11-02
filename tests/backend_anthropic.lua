@@ -707,7 +707,7 @@ test.describe("assistant Anthropic backend", function()
 
     http.post = old_post
     test.equal(ok_value, false)
-    test.equal(err_value, "conversation title response was empty")
+    test.equal(err_value, "Conversation title generation failed for Anthropic: HTTP 200: Anthropic stopped the response: max_tokens")
     test.equal(title_value, nil)
   end)
 

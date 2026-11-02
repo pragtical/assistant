@@ -35,4 +35,11 @@ function Lms:new(options)
   self.super.new(self, options)
 end
 
+---Request non-reasoning output without changing the loaded model's settings.
+function Lms:build_title_payload(prompt)
+  local payload = Lms.super.build_title_payload(self, prompt)
+  payload.reasoning_effort = "off"
+  return payload
+end
+
 return Lms

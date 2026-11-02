@@ -58,6 +58,87 @@ local function read_file(path)
 end
 
 test.describe("assistant app-server backend", function()
+  for _, accepted in ipairs({ true, false }) do
+    test.it("handles native steering " .. (accepted and "acknowledgement" or "rejection")
+      .. " without ending the active turn", function()
+      local proc = fake_proc({
+        '{"id":1,"result":{}}\n',
+        '{"id":2,"result":{"thread":{"id":"thr_1"}}}\n',
+        '{"id":3,"result":{"turn":{"id":"turn_1"}}}\n',
+        '{"method":"item/agentMessage/delta","params":{"itemId":"a","delta":"working"}}\n',
+        accepted and '{"id":4,"result":{"turnId":"turn_1"}}\n'
+          or '{"id":4,"error":{"code":-32600,"message":"no active turn"}}\n',
+        '{"method":"item/agentMessage/delta","params":{"itemId":"b","delta":"done"}}\n',
+        '{"method":"turn/completed","params":{"turn":{"id":"turn_1","status":"completed"}}}\n'
+      })
+      process = { REDIRECT_PIPE = real_process.REDIRECT_PIPE, start = function() return proc end }
+      local backend, agent = AppServerBackend(), Codex()
+      local conversation = Conversation(agent, "project")
+      conversation:add("user", "original", { autosave = false })
+      local attempted, acknowledged, response, failure
+      backend:send(agent, conversation, function(ok, err, text, meta)
+        if not ok then failure = err end
+        if meta and meta.done then response = text end
+        if not attempted and text == "working" then
+          attempted = backend:steer(agent, conversation, { "new direction", "test it" }, function(success)
+            acknowledged = success
+          end)
+        end
+      end)
+      coroutine.yield(0.4)
+      test.equal(attempted, true)
+      test.equal(acknowledged, accepted)
+      test.equal(response, "done")
+      test.equal(failure, nil)
+      local writes = table.concat(proc.writes)
+      test.ok(writes:find('"method":"turn/steer"', 1, true))
+      test.ok(writes:find('"expectedTurnId":"turn_1"', 1, true))
+      test.ok(writes:find('"text":"new direction"', 1, true))
+      test.equal(writes:find('"method":"turn/interrupt"', 1, true), nil)
+    end)
+  end
+
+  test.it("responds to unsupported server requests instead of hanging", function()
+    local proc = fake_proc({
+      '{"id":1,"result":{}}\n',
+      '{"id":2,"result":{"thread":{"id":"thr_1"}}}\n',
+      '{"id":3,"result":{"turn":{"id":"turn_1"}}}\n',
+      '{"id":"mcp","method":"mcpServer/elicitation/request","params":{}}\n',
+      '{"id":"tool","method":"item/tool/call","params":{}}\n',
+      '{"id":"unknown","method":"future/request","params":{}}\n',
+      '{"method":"item/agentMessage/delta","params":{"delta":"done"}}\n',
+      '{"method":"turn/completed","params":{"turn":{"id":"turn_1","status":"completed"}}}\n'
+    })
+    process = { REDIRECT_PIPE = real_process.REDIRECT_PIPE, start = function() return proc end }
+    local backend, agent = AppServerBackend(), Codex()
+    backend:send(agent, Conversation(agent, "project"), function() end)
+    coroutine.yield(0.4)
+    local json = require "core.json"
+    local replies = {}
+    for line in table.concat(proc.writes):gmatch("[^\n]+") do
+      local msg = json.decode(line)
+      if not msg.method then replies[msg.id] = msg end
+    end
+    test.equal(replies.mcp.result.action, "cancel")
+    test.equal(replies.tool.result.success, false)
+    test.equal(replies.unknown.error.code, -32601)
+  end)
+
+  test.it("clears locally answered approvals so steering can resume", function()
+    local backend, agent = AppServerBackend(), Codex()
+    backend.proc = fake_proc()
+    backend.turn_state = { pending_requests = { permission = {} }, steering_requests = {} }
+    local conversation = Conversation(agent, "project")
+    conversation.codex_thread_id = "thread"
+    backend.active_thread_id, backend.active_turn_id = "thread", "turn"
+    local request = { id = "permission", provider_id = "permission", kind = "command", raw = {} }
+    backend.turn_state.pending_requests.permission = request
+    backend.client_requests.permission = request
+    backend:resolve_approval(agent, conversation, request, "decline")
+    test.equal(backend.turn_state.pending_requests.permission.locally_resolved, true)
+    test.equal(backend:steer(agent, conversation, { "new input" }, function() end), true)
+  end)
+
   test.after_each(function()
     process = real_process
     config.plugins.assistant = real_assistant_config
@@ -363,9 +444,11 @@ test.describe("assistant app-server backend", function()
 
     coroutine.yield(0.4)
 
-    test.equal(response:find("- [x] Inspect", 1, true) ~= nil, true)
-    test.equal(response:find("- [ ] **Patch** _(in progress)_", 1, true) ~= nil, true)
-    test.equal(response:find("- [ ] Test", 1, true) ~= nil, true)
+    test.equal(response, "")
+    local plan = conversation:last().message
+    test.equal(plan:find("- [x] Inspect", 1, true) ~= nil, true)
+    test.equal(plan:find("- [ ] **Patch** _(in progress)_", 1, true) ~= nil, true)
+    test.equal(plan:find("- [ ] Test", 1, true) ~= nil, true)
   end)
 
   test.it("shows codex command execution details in activity messages", function()
@@ -406,7 +489,7 @@ test.describe("assistant app-server backend", function()
     test.equal(table.concat(statuses, "\n"):find("running command: make test", 1, true) ~= nil, true)
     test.equal(table.concat(statuses, "\n"):find("\nworking\n", 1, true) ~= nil, true)
     test.equal(md:find("**Running**:", 1, true) ~= nil, true)
-    test.equal(md:find("`make test`", 1, true) ~= nil, true)
+    test.equal(md:find("```sh\nmake test\n```", 1, true) ~= nil, true)
     test.equal(md:find("(completed)", 1, true) ~= nil, true)
   end)
 
@@ -662,7 +745,7 @@ test.describe("assistant app-server backend", function()
       '{"id":1,"result":{}}\n',
       '{"id":2,"result":{"thread":{"id":"thr_1"}}}\n',
       '{"id":3,"result":{"turn":{"id":"turn_1","status":"inProgress"}}}\n',
-      '{"method":"item/started","params":{"item":{"id":"cmd_1","type":"commandExecution","status":"inProgress","command":"make test","cwd":"project"}}}\n',
+      '{"method":"item/started","params":{"item":{"id":"cmd_1","type":"commandExecution","status":"inProgress","command":"make test","cwd":"project","reason":"Check for regressions."}}}\n',
       '{"method":"item/completed","params":{"item":{"id":"cmd_1","type":"commandExecution","status":"completed","exitCode":0,"command":"make test","cwd":"project","aggregatedOutput":"ok\\n"}}}\n',
       '{"method":"item/agentMessage/delta","params":{"itemId":"msg_1","delta":"done"}}\n',
       '{"method":"turn/completed","params":{"turn":{"id":"turn_1","status":"completed"}}}\n'
@@ -690,6 +773,7 @@ test.describe("assistant app-server backend", function()
     end
     test.equal(#activities, 1)
     test.equal(activities[1].message:find("Status: completed", 1, true) ~= nil, true)
+    test.ok(activities[1].message:find("Reason: Check for regressions.", 1, true))
     test.equal(activities[1].message:find("Output:", 1, true) ~= nil, true)
     test.equal(activities[1].message:find("ok", 1, true) ~= nil, true)
   end)
@@ -778,6 +862,8 @@ test.describe("assistant app-server backend", function()
       '{"id":2,"result":{"thread":{"id":"thr_1"}}}\n',
       '{"id":3,"result":{"turn":{"id":"turn_1","status":"inProgress"}}}\n',
       '{"id":4,"method":"item/commandExecution/requestApproval","params":{"itemId":"item_1","threadId":"thr_1","turnId":"turn_1","startedAtMs":1,"command":"make test","cwd":"project","reason":"verify"}}\n',
+      '{"method":"item/started","params":{"item":{"id":"item_1","type":"commandExecution","status":"inProgress","command":"make test"}}}\n',
+      '{"method":"item/completed","params":{"item":{"id":"item_1","type":"commandExecution","status":"completed","command":"make test","exitCode":0}}}\n',
       '{"method":"item/agentMessage/delta","params":{"delta":"ok"}}\n',
       '{"method":"turn/completed","params":{"turn":{"id":"turn_1","status":"completed"}}}\n'
     })
@@ -806,6 +892,16 @@ test.describe("assistant app-server backend", function()
 
     test.not_nil(requested)
     test.equal(requested.kind, "command")
+    local count = 0
+    for _, message in ipairs(conversation.messages) do
+      if message.role == "activity" then
+        count = count + 1
+        test.ok(message.message:find("Reason: verify", 1, true))
+        test.ok(message.message:find("Status: completed", 1, true))
+      end
+    end
+    test.equal(count, 1)
+    test.ok(conversation:to_markdown():find("Reason: verify", 1, true))
     local wrote_decision = false
     for _, write in ipairs(proc.writes) do
       if write:find('"id":4', 1, true)
@@ -1205,7 +1301,11 @@ test.describe("assistant app-server backend", function()
   test.it("starts codex thread compaction", function()
     local proc = fake_proc({
       '{"id":1,"result":{}}\n',
-      '{"id":2,"result":{"ok":true}}\n'
+      '{"id":2,"result":{"thread":{"id":"thr_1"}}}\n',
+      '{"id":3,"result":{}}\n',
+      '{"method":"item/started","params":{"threadId":"thr_1","item":{"type":"contextCompaction","id":"cmp"}}}\n',
+      '{"method":"item/completed","params":{"threadId":"thr_1","item":{"type":"contextCompaction","id":"cmp"}}}\n',
+      '{"method":"turn/completed","params":{"threadId":"thr_1","turn":{"id":"compact-turn","status":"completed"}}}\n'
     })
     process = {
       REDIRECT_PIPE = real_process.REDIRECT_PIPE,

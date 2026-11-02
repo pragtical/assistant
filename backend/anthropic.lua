@@ -509,7 +509,7 @@ local function tool_activity_text(agent, call, status, result, activity_context)
   table.insert(lines, "Tool: `" .. tostring(resolved or "unknown") .. "`")
   local args = call and call.arguments or {}
   if type(args) == "table" then
-    if args.cmd or args.command then table.insert(lines, "Command: `" .. tostring(args.cmd or args.command) .. "`") end
+    if args.cmd or args.command then table.insert(lines, "Command:\n\n" .. Tool.fenced(args.cmd or args.command, "sh") .. "\n") end
     if args.workdir or args.cwd then table.insert(lines, "Cwd: `" .. tostring(args.workdir or args.cwd) .. "`") end
     if args.path then table.insert(lines, "Path: " .. Tool.file_link_or_ticked(args.path, activity_context)) end
     if args.directory then table.insert(lines, "Directory: " .. Tool.relative_path_or_ticked(args.directory, activity_context)) end
@@ -1146,7 +1146,8 @@ function AnthropicBackend:generate_conversation_title(agent, conversation, promp
     is_cancelled = function() return cancel_epoch ~= self.cancel_epoch end,
     on_done = function(ok, err, result, info)
       if cancel_epoch ~= self.cancel_epoch then callback(false, "request cancelled"); return end
-      if ok and not is_http_error(info) then
+      local response_error = agent:parse_response_error(result)
+      if ok and not is_http_error(info) and not response_error then
         if conversation and conversation.append_raw_response then
           conversation:append_raw_response("anthropic-title-response", result)
         end
@@ -1160,7 +1161,7 @@ function AnthropicBackend:generate_conversation_title(agent, conversation, promp
         if conversation and conversation.append_raw_response and result ~= nil then
           conversation:append_raw_response("anthropic-title-error", result)
         end
-        callback(false, request_error("Conversation title generation", agent, info, result, err), nil, { info = info })
+        callback(false, request_error("Conversation title generation", agent, info, response_error or result, err), nil, { info = info })
       end
     end
   })
@@ -1307,6 +1308,8 @@ function AnthropicBackend:send(agent, conversation, callback)
       if is_cancelled() then fail("request cancelled"); return end
       local call = calls[index]
       if not call then
+        callback(true, nil, nil, { event = "tool_batch_complete" })
+        if is_cancelled() then fail("request cancelled"); return end
         if finish_plan_if_complete() then return end
         agent:set_loading(true)
         conversation:set_status("working", { autosave = false })
@@ -1542,7 +1545,7 @@ function AnthropicBackend:send(agent, conversation, callback)
         return
       end
       if conversation.tool_approved
-        and conversation:tool_approved(resolved_name)
+        and conversation:tool_approved(assistant_tools.approval_key(resolved_name))
       then
         self:resolve_tool_call(agent, conversation, { id = call.id or call.call_id or tostring(index) }, "allow", notify_activity_update)
         return
@@ -1583,7 +1586,7 @@ function AnthropicBackend:send(agent, conversation, callback)
           id = call.id or call.call_id or tostring(index),
           call = call,
           title = "Approve tool",
-          body = agent:tool_call_display(call),
+          body = assistant_tools.approval_body(resolved_name, agent:tool_call_display(call)),
           options = request_options
         }
       })
@@ -2021,32 +2024,31 @@ function AnthropicBackend:resolve_tool_call(agent, conversation, request, decisi
     if prefix then
       conversation:approve_command_prefix(prefix)
     elseif conversation.approve_tool then
-      conversation:approve_tool(call.name)
+      conversation:approve_tool(assistant_tools.approval_key(call.name))
     end
   elseif decision == "allow_session"
     and conversation.approve_tool
   then
-    conversation:approve_tool(call.name)
+    conversation:approve_tool(assistant_tools.approval_key(call.name))
   end
 
   conversation:set_status("calling tool", { autosave = false })
   agent:set_loading(true)
   local cancel_epoch = self.cancel_epoch
   core.add_background_thread(function()
-    local previous_confirm = assistant_tools.set_confirm_write(function()
-      return true
-    end)
     local protected_ok, ok, result = pcall(function()
       local previous_conversation = agent._assistant_tool_conversation
       agent._assistant_tool_conversation = conversation
       local execute_ok, tool_ok, tool_result = pcall(function()
-        return agent:execute_tool(call)
+        return agent:execute_tool(call, {
+          is_cancelled = function() return self:is_cancelled(cancel_epoch) end,
+          confirm = function() return true end
+        })
       end)
       agent._assistant_tool_conversation = previous_conversation
       if not execute_ok then error(tool_ok) end
       return tool_ok, tool_result
     end)
-    assistant_tools.set_confirm_write(previous_confirm)
     if not protected_ok then
       result = ok or "unknown tool exception"
       ok = false

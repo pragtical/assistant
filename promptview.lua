@@ -21,6 +21,7 @@ local process_tools = require "plugins.assistant.tool.process"
 local agent_config = require "plugins.assistant.agent_config"
 local ModelDialog = require "plugins.assistant.ui.modeldialog"
 local RequestPanel = require "plugins.assistant.ui.requestpanel"
+local BrowserSearch = require "plugins.assistant.web.browser"
 local PromptQueue = require "plugins.assistant.ui.promptqueue"
 local Ollama = require "plugins.assistant.agent.ollama"
 local HttpBackend = rawget(_G, "net") and require "plugins.assistant.backend.http" or nil
@@ -519,6 +520,10 @@ function PromptView:new(options)
   configure_icon_button(self.clear_button, "C")
   self.line = Line(self, 2, style.padding.x)
   self.request_panel = RequestPanel(self)
+  self.browser_requests = {}
+  BrowserSearch.register_view(self.conversation, function(message, respond)
+    self:handle_browser_search(message, respond)
+  end)
   self.queue_panel = PromptQueue(self)
 
   self.transcript = MarkdownView({
@@ -646,8 +651,44 @@ end
 
 local interaction_fields = {
   question = "pending_user_input_request", approval = "pending_approval_request",
-  tool = "pending_tool_call_request", plan = "pending_implement_plan_request"
+  tool = "pending_tool_call_request", plan = "pending_implement_plan_request",
+  browser = "pending_browser_request", local_ui = "pending_local_ui_request"
 }
+
+---Pause a browser tool call for explicit human verification or origin approval.
+function PromptView:handle_browser_search(message, respond)
+  if message.event == "shutdown" then self:cancel(); return end
+  if self.closed then if respond then respond("cancel") end; return end
+  local request = self.browser_requests[message.id]
+  if message.event == "finished" then
+    self.browser_requests[message.id] = nil
+    if self.pending_browser_request == request then self.pending_browser_request = nil end
+    self:clear_interactions(message.id)
+    return
+  end
+  request = request or { id = message.id }
+  self.browser_requests[message.id] = request
+  local origin = message.reason == "origin"
+  local choices = origin and {
+    { text = "Allow origin", action = "approve_origin", info = tostring(message.origin) },
+    { text = "Cancel search", action = "cancel" }
+  } or {
+    { text = "Open Browser", action = "intervene", info = message.headed and "Show the search browser."
+      or "Restart visibly with the same dedicated profile. The challenge may restart." },
+    { text = "Resume", action = "resume", info = "Check results after completing verification manually." },
+    { text = "Cancel search", action = "cancel" }
+  }
+  self:enter_interaction("browser", request, origin and "Approve browser origin" or "Browser verification", {
+    body = origin and ("Search navigation requires permission for " .. tostring(message.origin))
+      or (tostring(message.engine) .. ": " .. tostring(message.reason) .. " requires human intervention."),
+    suggest = function() return choices end,
+    validate = function(_, choice) return choice ~= nil end,
+    submit = function(_, choice)
+      self.pending_browser_request = nil
+      respond(choice and choice.action or "cancel")
+    end,
+  })
+end
 
 ---Show the next queued request without resolving anything automatically.
 function PromptView:activate_interaction()
@@ -680,11 +721,20 @@ function PromptView:enter_interaction(kind, request, title, options)
   local spec = {}
   for key, value in pairs(options) do spec[key] = value end
   spec.body = options.body or request.body or ""
-  spec.submit = function(text, choice)
+  if kind == "local_ui" then
+    spec.cancel = function(...)
+      if options.cancel then options.cancel(...) end
+      if self.interaction_current == entry and entry.revision == revision then
+        self.pending_local_ui_request = nil
+        self:clear_interactions(entry.request.id)
+      end
+    end
+  end
+  spec.submit = function(text, choice, selected)
     if self.interaction_current ~= entry or entry.revision ~= revision then return end
     self.request_panel:hide()
     core.set_active_view(self.prompt)
-    callback(text, choice)
+    callback(text, choice, selected)
     if self.interaction_current == entry and entry.revision == revision then
       self.interaction_current = nil
       self.request_panel:clear()
@@ -778,14 +828,23 @@ end
 
 ---Handle try close.
 function PromptView:try_close(do_close)
+  if self.closed then do_close(); return end
   self.closed = true
   self.submit_generation = self.submit_generation + 1
+  BrowserSearch.cancel_conversation(self.conversation)
+  BrowserSearch.register_view(self.conversation, nil)
+  self:clear_interactions()
   process_tools.close_conversation_sessions(self.conversation)
   if self.backend and self.backend.close then
     self.backend:close()
   elseif self.backend and self.backend.cancel then
     self.backend:cancel()
   end
+  -- Embedded documents are not in core.docs, so the editor cannot close them.
+  self.prompt_doc:on_close()
+  self.raw_transcript_doc:on_close()
+  self.request_panel.input.textview.doc:on_close()
+  core.collect_garbage = true
   PromptView.super.try_close(self, do_close)
 end
 
@@ -870,6 +929,7 @@ function PromptView:refresh_collaboration_modes()
   if not self.agent:has_capability("collaboration_modes") then return end
   if not (self.backend and self.backend.list_collaboration_modes) then return end
   self.backend:list_collaboration_modes(self.agent, function(ok, err, modes)
+    if self.closed then return end
     if not ok then
       core.warn("Assistant: could not list collaboration modes: %s", err or "unknown error")
       return
@@ -1177,6 +1237,10 @@ function PromptView:refresh_controls()
       local used = self.conversation:context_used()
       if used then table.insert(parts, string.format("%d context used", used)) end
     end
+    local cost = self.conversation.usage and self.conversation.usage.cost
+    if type(cost) == "table" and tonumber(cost.amount) and type(cost.currency) == "string" then
+      table.insert(parts, string.format("%.4g %s", cost.amount, cost.currency))
+    end
   end
   local queued = #(self.prompt_queue or {})
   if queued > 0 then
@@ -1273,6 +1337,7 @@ end
 
 ---Handle refresh.
 function PromptView:refresh()
+  if self.closed then return end
   self:sync_child_view_titles()
   local transcript_view = self:get_transcript_view()
   local follow_bottom = view_is_at_bottom(transcript_view)
@@ -1296,8 +1361,28 @@ end
 
 ---Handle prepare backend.
 function PromptView:prepare_backend()
+  if self.backend and self.backend.query then
+    self.backend.on_event = function(ok, err, response, meta)
+      if self.closed then return end
+      if not ok then core.warn("Assistant: %s", err or "Provider event failed"); return end
+      if meta and meta.event == "async_answer" then self:queue_prompt(response); self:drain_prompt_queue(); return end
+      if meta and meta.event == "user_input_request" then self:handle_user_input_request(meta.request)
+      elseif meta and meta.event == "approval_request" then self:handle_approval_request(meta.request) end
+      if meta and meta.event == "config_update" then
+        self:reset_collaboration_modes(self.agent:get_collaboration_modes())
+        local dialog = self.session_config_dialog
+        if dialog and dialog:is_visible() then
+          local selected = dialog.options[dialog.index or 1]
+          dialog.options = self.agent.session_config_options or self.agent.acp_config_options or {}
+          dialog:populate(selected and selected.id)
+        end
+      end
+      self:refresh()
+    end
+  end
   if not (self.backend and self.backend.prepare) then return end
   self.backend:prepare(self.agent, self.conversation, function(ok, err)
+    if self.closed then return end
     if not ok and err and err ~= "codex app-server is busy" then
       core.warn("Assistant: could not prepare %s backend: %s",
         self.agent.display_name or self.agent.name,
@@ -1338,6 +1423,7 @@ end
 ---Restore queued input without discarding a draft already in the editor.
 function PromptView:edit_queued_prompt(index)
   index = index or #self.prompt_queue
+  if self.queue_steering and index <= self.queue_steering.count then return false end
   local text = self.prompt_queue[index]
   if not text then return false end
   if get_text(self.prompt_doc):find("%S") then
@@ -1355,6 +1441,7 @@ function PromptView:edit_queued_prompt(index)
 end
 
 function PromptView:remove_queued_prompt(index)
+  if self.queue_steering and index and index <= self.queue_steering.count then return false end
   if not index or not self.prompt_queue[index] then return false end
   table.remove(self.prompt_queue, index)
   self.prompt_queue_revision = self.prompt_queue_revision + 1
@@ -1372,6 +1459,7 @@ end
 
 ---Handle drain prompt queue.
 function PromptView:drain_prompt_queue()
+  if self:has_active_prompt_turn() then return self:steer_prompt_queue() end
   if self.closed or self.prompt_queue_paused or self.prompt_queue_scheduled
     or #self.prompt_queue == 0 or self:has_active_prompt_turn()
   then return false end
@@ -1388,6 +1476,52 @@ function PromptView:drain_prompt_queue()
     self.prompt_queue_revision = self.prompt_queue_revision + 1
     self:dispatch_prompt_turn(text)
   end)
+  return true
+end
+
+---Keep reserved prompts queued until the provider acknowledges native steering.
+function PromptView:steer_prompt_queue()
+  if self.closed or self.prompt_queue_paused or #self.prompt_queue == 0
+    or self.queue_steering or self.queue_steering_blocked == self.submit_generation
+    or not (self.backend and self.backend.steer)
+  then return false end
+  local texts = { table.unpack(self.prompt_queue) }
+  local pending = { count = #texts, generation = self.submit_generation }
+  self.queue_steering = pending
+  local started = self.backend:steer(self.agent, self.conversation, texts, function(ok)
+    if self.queue_steering ~= pending then return end
+    if pending.generation ~= self.submit_generation or self.closed then
+      self.queue_steering = nil
+      return
+    end
+    if ok then
+      self:deliver_queued_prompts(pending.count, true)
+    else
+      self.queue_steering_blocked = self.submit_generation
+    end
+    if self.queue_steering == pending then self.queue_steering = nil end
+    self:refresh_controls()
+  end)
+  if not started and self.queue_steering == pending then self.queue_steering = nil end
+  return started == true
+end
+
+---Admit queued input only after the backend has recorded a complete tool batch.
+function PromptView:deliver_queued_prompts(count, acknowledged)
+  if self.closed or (self.prompt_queue_paused and not acknowledged) or #self.prompt_queue == 0
+    or self.conversation:has_unresolved_tool_calls()
+  then return false end
+  count = math.min(count or #self.prompt_queue, #self.prompt_queue)
+  for index = 1, count do
+    local text = self.prompt_queue[index]
+    self.conversation:add("user", text, { autosave = false })
+  end
+  self.conversation:add("user", Backend.QUEUED_CONTINUATION,
+    { autosave = false, meta = { provider_only = true, queued_continuation = true } })
+  for _ = 1, count do table.remove(self.prompt_queue, 1) end
+  self.prompt_queue_revision = self.prompt_queue_revision + 1
+  self.conversation:save()
+  self:refresh()
   return true
 end
 
@@ -1590,6 +1724,16 @@ function PromptView:dispatch_prompt_turn(text)
   ---Handle response.
   local function handle_response(ok, err, response, meta)
     if generation ~= self.submit_generation then return end
+    if ok and meta and (meta.event == "title_update" or meta.event == "commands_update") then
+      self.name = self.conversation.title
+      self:refresh()
+      return
+    end
+    if ok and meta and meta.event == "tool_batch_complete" then
+      finalize_pending_assistant()
+      self:deliver_queued_prompts()
+      return
+    end
     if ok and meta and meta.event == "user_input_request" and meta.request then
       handle_request_transition(function(request)
         self:handle_user_input_request(request)
@@ -1942,8 +2086,9 @@ function PromptView:ensure_conversation_title()
       local delay = math.min(300, 30 * 2 ^ math.min(4, self.title_failures - 1))
       self.title_retry_at = system.get_time() + delay
       if core.request_update then core.request_update(delay) end
-      if conf.debug then
-        core.error("Assistant: could not generate conversation title: %s", err or "unknown error")
+      if err ~= "request cancelled" and (self.title_failures == 1 or conf.debug) then
+        core.warn("Assistant: could not generate conversation title: %s; retrying in %ds",
+          err or "unknown error", delay)
       end
       return
     end
@@ -2009,6 +2154,10 @@ function PromptView:handle_user_input_request(request)
     return
   end
   self.pending_user_input_request = request
+  if request.elicitation then
+    require("plugins.assistant.ui.acpinteraction").elicit(self, request)
+    return
+  end
   local questions = request.questions or {}
   local answers = {}
 
@@ -2115,6 +2264,7 @@ function PromptView:handle_approval_request(request)
     choices = { { text = "Allow", decision = "accept" }, { text = "Deny", decision = "decline" } }
   end
   self:enter_interaction("approval", request, request.title or "Assistant Approval", {
+    body = request.body or request.description,
     suggest = function() return choices end,
     validate = function(_, choice) return choice ~= nil end,
     submit = function(_, choice)
@@ -2233,6 +2383,10 @@ end
 
 ---Cancel the active operation.
 function PromptView:cancel()
+  self.queue_steering = nil
+  BrowserSearch.cancel_conversation(self.conversation)
+  self.pending_browser_request = nil
+  self.browser_requests = {}
   self.prompt_queue_paused = #self.prompt_queue > 0
   self.submit_generation = (self.submit_generation or 0) + 1
   self:clear_interactions()
@@ -2326,6 +2480,11 @@ end
 
 ---Compact compact.
 function PromptView:compact()
+  if self.backend and self.backend.available_commands then
+    for _, cmd in ipairs(self.backend.available_commands) do
+      if cmd.name == "compact" then self:dispatch_prompt_turn("/compact"); return end
+    end
+  end
   local native_compact = self.agent
     and self.agent:has_capability("compact")
     and self.backend
@@ -2404,17 +2563,24 @@ function PromptView.compact_predicate()
     and view.agent:has_capability("local_compact")
     and view.backend
     and view.backend.local_compact
+  if view and view.backend then
+    for _, cmd in ipairs(view.backend.available_commands or {}) do
+      if cmd.name == "compact" then native_compact = true end
+    end
+  end
   return view
     and (native_compact or local_compact)
-    and not view.agent:loading(),
+    and not view:has_active_prompt_turn(),
     view
 end
 
 ---Open model dialog.
 function PromptView:open_model_dialog()
+  if self.backend and self.backend.session_config then self:open_session_settings(); return end
   self.agent:set_loading(true)
   self:refresh()
   self.backend:list_models(self.agent, function(ok, err, models)
+    if self.closed then return end
     self.agent:set_loading(false)
     self:refresh()
     if not ok then
@@ -2440,9 +2606,46 @@ function PromptView:open_model_dialog()
   end)
 end
 
+---Show all server-provided ACP session selectors, not only models.
+function PromptView:open_session_settings()
+  if not self.backend.session_config then return end
+  self.backend:session_config(self.agent, self.conversation, function(ok, err, options)
+    if self.closed then return end
+    if not ok then core.error("Assistant: %s", err); return end
+    if #options == 0 then core.warn("Assistant: agent did not report session settings"); return end
+    self:refresh()
+    local Dialog = require "plugins.assistant.ui.acpconfigdialog"
+    self.session_config_dialog = Dialog(options, function(id, value, done)
+      self.backend:set_session_config(self.agent, self.conversation, id, value, function(success, problem)
+        self.collaboration_modes = nil
+        self:refresh()
+        done(success, problem, self.agent.session_config_options or self.agent.acp_config_options or {})
+      end)
+    end)
+    self.session_config_dialog:show()
+  end)
+end
+
+function PromptView:show_agent_commands(prefix)
+  return require("plugins.assistant.ui.acpinteraction").commands(self, prefix, function(text)
+    set_doc_text(self.prompt_doc, text)
+    core.set_active_view(self.prompt)
+  end)
+end
+
+function PromptView:slash_command_prefix()
+  if core.active_view ~= self.prompt or self.interaction_current then return nil end
+  return get_text(self.prompt_doc):match("^/([%w_-]*)$")
+end
+
 ---Update update.
 function PromptView:update()
   if not PromptView.super.update(self) then return end
+  if self.provider_queue_refresh and self.interaction_current
+    and self.interaction_current.request.id == "codex-provider-queue"
+    and not self.backend.active and self.provider_queue_revision ~= (self.backend.queue_revision or 0) then
+    self.provider_queue_refresh()
+  end
   self:ensure_conversation_title()
   self:drain_prompt_queue()
   local pos = self:get_position()
@@ -2488,6 +2691,8 @@ function PromptView:update()
   self.configure_button:set_position(x, button_y)
 
   self.title:set_position(left, title_y)
+  local title_width = self.title:get_content_size()
+  self.title:set_size(title_width, title_h)
   local status_x = self.title:get_right() + padding
   self.status:set_position(status_x, title_y)
   if self.mode_select:is_visible() then
@@ -2497,8 +2702,14 @@ function PromptView:update()
     self.mode_select:update_size_position()
     local mode_x = x - mode_w - button_gap
     self.mode_select:set_position(mode_x, button_y)
+    self.title:set_size(math.min(title_width, math.max(0, mode_x - left - padding)), title_h)
+    status_x = self.title:get_right() + padding
+    self.status:set_position(status_x, title_y)
     self.status:set_size(math.max(0, mode_x - status_x - padding), title_h)
   else
+    self.title:set_size(math.min(title_width, math.max(0, x - left - padding)), title_h)
+    status_x = self.title:get_right() + padding
+    self.status:set_position(status_x, title_y)
     self.status:set_size(math.max(0, x - status_x - padding), title_h)
   end
 

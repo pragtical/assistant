@@ -290,8 +290,11 @@ local function compact_activity_markdown(msg, project_dir)
   if not text:find("\n", 1, true) and text:match("^[%w%s]+$") then return "**" .. text .. "**" end
 
   local status = activity_field(text, "Status")
+  local reason = activity_field(text, "Reason")
+  local explanation = reason and ("Reason: " .. reason .. "\n\n") or ""
   local tool = activity_field(text, "Tool")
-  local command = activity_field(text, "Command") or activity_first_ticked_line(text)
+  local _, fenced_command = text:match("\n(`+)sh\n(.-)\n%1")
+  local command = fenced_command or activity_field(text, "Command") or activity_first_ticked_line(text)
   local cwd = activity_field(text, "Cwd")
   local path = activity_field(text, "Path") or activity_first_ticked_line(text)
   local url = activity_field(text, "URL")
@@ -299,11 +302,14 @@ local function compact_activity_markdown(msg, project_dir)
 
   if text:find("^Running command", 1, false) then
     if tool then
-      local line = "**Running command**: " .. Tool.ticked(command or "command")
+      local line = "**Running command**"
       if cwd and cwd ~= "" then line = line .. " in " .. Tool.ticked(cwd) end
-      return line .. activity_status(status)
+      if tool == "exec_command" then
+        return line .. activity_status(status) .. ":\n\n" .. explanation .. Tool.fenced(command or "command", "sh")
+      end
+      return line .. ": " .. Tool.ticked(command or "command") .. activity_status(status)
     end
-    return "**Running**: " .. Tool.ticked(command or "command") .. activity_status(status)
+    return "**Running**:" .. activity_status(status) .. "\n\n" .. explanation .. Tool.fenced(command or "command", "sh")
   end
 
   if text:find("^Editing files", 1, false) then
@@ -337,6 +343,7 @@ local function compact_activity_markdown(msg, project_dir)
   if title and (path or status) and not title:find(": ", 1, true) then
     local target = path and path ~= "" and (" " .. activity_target(path, "file", project_dir)) or ""
     local line = "**" .. title .. "**:" .. target .. activity_status(status)
+    if fenced_command then return line .. "\n\n" .. explanation .. Tool.fenced(fenced_command, "sh") end
     return diff and (line .. "\n\n" .. diff) or line
   end
 

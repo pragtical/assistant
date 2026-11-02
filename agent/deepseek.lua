@@ -84,7 +84,7 @@ function DeepSeek:new(options)
   options.base_url = options.base_url or "https://api.deepseek.com"
   options.endpoint = options.endpoint or "/v1/chat/completions"
   options.models_endpoint = options.models_endpoint or "/v1/models"
-  options.model = options.model or "deepseek-chat"
+  options.model = options.model or "deepseek-flash"
   options.api_key_env = options.api_key_env or "DEEPSEEK_API_KEY"
   options.default_reasoning_effort = options.default_reasoning_effort or DEFAULT_REASONING_EFFORT
   options.strict_tools = options.strict_tools == true
@@ -177,7 +177,9 @@ end
 ---@return table payload
 function DeepSeek:build_title_payload(prompt)
   local payload = DeepSeek.super.build_title_payload(self, prompt)
-  payload.reasoning_effort = self:configured_deepseek_reasoning_effort()
+  payload.thinking = { type = "disabled" }
+  payload.reasoning_effort = "none"
+  payload.max_tokens = 256
   return payload
 end
 

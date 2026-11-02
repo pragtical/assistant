@@ -1,0 +1,73 @@
+name: Browser helper
+on:
+  push:
+    paths: ['browser-helper/**', '.github/workflows/browser-helper.yml']
+  pull_request:
+    paths: ['browser-helper/**', '.github/workflows/browser-helper.yml']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish browser-v1.0.0 runtime assets
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    env:
+      PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/browser-helper/.browsers
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts
+        working-directory: browser-helper
+      - run: npx playwright install --with-deps chromium
+        working-directory: browser-helper
+      - run: npm test
+        working-directory: browser-helper
+      - run: npm run build:bootstrap
+        working-directory: browser-helper
+      - run: git diff --exit-code -- bootstrap.cjs bootstrap.LICENSE
+        working-directory: browser-helper
+      - run: xvfb-run -a npm run test:browser
+        if: runner.os == 'Linux'
+        working-directory: browser-helper
+      - run: npm run test:browser
+        if: runner.os != 'Linux'
+        working-directory: browser-helper
+      - run: node build-bundle.mjs
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        working-directory: browser-helper
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch' && inputs.publish
+        with:
+          name: browser-${{ matrix.os }}
+          path: browser-helper/dist/*
+  publish:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Merge platform manifests
+        run: node browser-helper/merge-manifests.mjs artifacts
+      - name: Publish immutable versioned assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create browser-v1.0.0 artifacts/* --title 'Browser helper 1.0.0' --notes 'Optional browser-search dependencies. Install only through explicit Assistant setup.'

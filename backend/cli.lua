@@ -5,6 +5,7 @@ local Backend = require "plugins.assistant.backend"
 ---One-shot subprocess backend for CLI-style agents.
 ---@class assistant.backend.CliBackend : assistant.Backend
 ---@field proc process|nil
+---@field closed boolean
 local CliBackend = Backend:extend()
 
 local READ_SIZE = 1024 * 8
@@ -12,6 +13,7 @@ local READ_SIZE = 1024 * 8
 ---Create a new instance.
 function CliBackend:new()
   self.super.new(self, "cli")
+  self.closed = false
   self.proc = nil
 end
 
@@ -21,6 +23,17 @@ function CliBackend:cancel()
   if self.proc and self.proc:running() then
     self.proc:terminate()
   end
+end
+
+---Permanently close this backend; cancellation alone permits another send.
+function CliBackend:close()
+  if self.closed then return end
+  self.closed = true
+  CliBackend.super.cancel(self)
+  if self.proc and self.proc:running() then self.proc:kill() end
+  self.proc = nil
+  self.active = false
+  self.on_event = nil
 end
 
 ---Parse jsonl.
@@ -65,6 +78,7 @@ end
 ---@param conversation assistant.Conversation
 ---@param callback fun(ok: boolean, err?: string, text?: string, meta?: table)
 function CliBackend:send(agent, conversation, callback)
+  if self.closed then callback(false, "CLI backend is closed"); return end
   local request_id = self:begin_request()
   local cancel_epoch = self.cancel_epoch
   local function is_cancelled()
@@ -117,6 +131,8 @@ function CliBackend:send(agent, conversation, callback)
       if err and err ~= "" then table.insert(stderr, err) end
       coroutine.yield(0.02)
     end
+
+    if self.closed then agent:set_loading(false); return end
 
     if is_cancelled() and proc:running() then
       proc:terminate()

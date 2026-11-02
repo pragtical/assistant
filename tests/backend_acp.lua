@@ -1,9 +1,11 @@
 local test = require "core.test"
 dofile("tests/helper.inc")
 local config = require "core.config"
+local core = require "core"
 local Conversation = require "plugins.assistant.conversation"
 local AcpBackend = require "plugins.assistant.backend.acp"
 local Copilot = require "plugins.assistant.agent.copilot"
+local jsonutil = require "plugins.assistant.jsonutil"
 
 local real_process = process
 
@@ -61,6 +63,263 @@ test.describe("assistant ACP backend", function()
     config.plugins.assistant.reasoning_activity_messages = old_reasoning_activity_messages
     config.plugins.assistant.reasoning_effort = old_reasoning_effort
     config.plugins.assistant.verbose_activity = old_verbose_activity
+  end)
+
+  test.it("defaults Copilot configuration to auto without replacing an explicit model", function()
+    local agent_config = require "plugins.assistant.agent_config"
+    test.equal(Copilot().model, "auto")
+    test.equal(Copilot():display_reasoning_effort(), nil)
+    test.equal(agent_config.resolve("copilot", { agents = {} }).model, "auto")
+    test.equal(agent_config.resolve("copilot", { agents = { copilot = { model = "chosen" } } }).model, "chosen")
+    test.equal(Copilot({ model = "chosen" }).model, "chosen")
+  end)
+
+  test.it("permanently closes Copilot transport, terminals and callbacks", function()
+    local proc = fake_proc()
+    install_process(proc)
+    local agent, backend = Copilot(), AcpBackend()
+    local conversation = Conversation(agent, "project")
+    test.equal(backend:start(agent, conversation), true)
+    local terminal = { killed = false }
+    function terminal:running() return not self.killed end
+    function terminal:kill() self.killed = true end
+    function terminal:read_stdout() return "" end
+    function terminal:wait() return self.killed and 137 or nil end
+    backend.terminals.one = { proc = terminal, output = "", limit = 100, waiters = {} }
+    backend.on_event = function() error("Closed backend emitted an event") end
+    backend.pending_requests.one = { request = { id = "one" } }
+    backend.read_buffer = "partial JSON"
+    backend:close()
+    backend:close()
+    test.equal(proc.killed, true)
+    test.equal(terminal.killed, true)
+    test.equal(backend.transport, nil)
+    test.equal(backend.on_event, nil)
+    test.equal(backend.current_state, nil)
+    test.equal(next(backend.pending_requests), nil)
+    test.equal(next(backend.terminals), nil)
+    test.equal(backend.read_buffer, "")
+    local starts = 0
+    process.start = function() starts = starts + 1; return proc end
+    local failures = 0
+    local function rejected(ok, err)
+      test.equal(ok, false)
+      test.equal(err, "ACP backend is closed")
+      failures = failures + 1
+    end
+    backend:send(agent, conversation, rejected)
+    backend:query(agent, conversation, "session/list", {}, rejected)
+    backend:list_models(agent, rejected)
+    backend:list_collaboration_modes(agent, rejected)
+    test.equal(backend:start(agent, conversation), false)
+    test.equal(failures, 4)
+    test.equal(starts, 0)
+  end)
+
+  test.it("rejects a queued ACP query after its transport closes", function()
+    local proc = fake_proc()
+    install_process(proc)
+    local agent, backend, failure = Copilot(), AcpBackend()
+    backend:query(agent, Conversation(agent, "project"), "session/list", {}, function(ok, err)
+      if not ok then failure = err end
+    end)
+    backend:close()
+    coroutine.yield(0.1)
+    test.equal(failure, "ACP backend is closed")
+    test.equal(#proc.writes, 0)
+    test.equal(backend.active, false)
+    test.equal(backend.transport, nil)
+  end)
+
+  test.it("safely closes while ACP transport startup is suspended", function()
+    local transports = require "plugins.assistant.backend.transport"
+    local new = transports.new
+    local backend, agent = AcpBackend(), Copilot()
+    local stopped = 0
+    local fake = { is_starting = function() return true end, stop = function() stopped = stopped + 1 end }
+    transports.new = function() return fake end
+    local task = coroutine.create(function() return backend:start(agent, Conversation(agent, "project")) end)
+    local resumed, result = coroutine.resume(task)
+    transports.new = new
+    test.equal(resumed, true)
+    test.equal(coroutine.status(task), "suspended")
+    backend:close()
+    local completed, ok, err = coroutine.resume(task)
+    test.equal(completed, true)
+    test.equal(ok, false)
+    test.equal(err, "ACP backend is closed")
+    test.ok(stopped >= 1)
+    test.equal(backend.transport, nil)
+  end)
+
+  test.it("cancelling ACP still allows a later request", function()
+    local proc = fake_proc({ '{"id":1,"result":{"protocolVersion":1}}\n', '{"id":2,"result":{}}\n' })
+    install_process(proc)
+    local backend, agent, success = AcpBackend(), Copilot()
+    backend:cancel()
+    backend:query(agent, Conversation(agent, "project"), "session/list", {}, function(ok) success = ok end)
+    coroutine.yield(0.2)
+    test.equal(success, true)
+    test.equal(proc.killed, false)
+    backend:close()
+  end)
+
+  for _, operation in ipairs({ "send", "list_models" }) do
+    test.it("rejects delayed ACP " .. operation .. " after closing", function()
+      local proc = fake_proc()
+      install_process(proc)
+      local backend, agent, failure = AcpBackend(), Copilot()
+      local function callback(ok, err) if not ok then failure = err end end
+      if operation == "send" then backend:send(agent, Conversation(agent, "project"), callback)
+      else backend:list_models(agent, callback) end
+      backend:close()
+      coroutine.yield(0.1)
+      test.equal(failure, "ACP backend is closed")
+      test.equal(#proc.writes, 0)
+      test.equal(proc.killed, true)
+      test.equal(agent:loading(), false)
+      test.equal(backend.current_state, nil)
+      test.equal(backend.active, false)
+    end)
+  end
+
+  test.it("stops an ACP partial write safely when its backend closes", function()
+    local proc = fake_proc()
+    function proc:write() return 1 end
+    install_process(proc)
+    local backend, agent = AcpBackend(), Copilot()
+    test.equal(backend:start(agent, Conversation(agent, "project")), true)
+    local task = coroutine.create(function() return backend:notify("example", { text = "partial" }) end)
+    test.equal(coroutine.resume(task), true)
+    test.equal(coroutine.status(task), "suspended")
+    backend:close()
+    local resumed, ok, err = coroutine.resume(task)
+    test.equal(resumed, true)
+    test.equal(ok, false)
+    test.equal(err, "ACP backend is closed")
+  end)
+
+  test.it("creates a new session without probing an unsupported saved session", function()
+    local proc = fake_proc({
+      '{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}\n',
+      '{"id":2,"result":{"sessionId":"fresh"}}\n',
+      '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"recovered"}}}}\n',
+      '{"id":3,"result":{"stopReason":"end_turn"}}\n'
+    })
+    install_process(proc)
+    local agent, backend = Copilot(), AcpBackend()
+    local conversation = Conversation(agent, "project")
+    conversation.acp_session_id = "old"
+    conversation:add("user", "remember this requirement", { autosave = false })
+    conversation:add("assistant", "previous progress", { autosave = false })
+    conversation:add("user", "continue", { autosave = false })
+    backend:send(agent, conversation, function() end)
+    coroutine.yield(0.4)
+    local writes = table.concat(proc.writes)
+    test.equal(conversation.acp_session_id, "fresh")
+    test.equal(writes:find('"method":"session/load"', 1, true), nil)
+    test.equal(writes:find('"sessionId":"old"', 1, true), nil)
+    test.ok(writes:find("remember this requirement", 1, true))
+    test.ok(writes:find("previous progress", 1, true))
+    backend:close()
+  end)
+
+  test.it("rejects an incompatible ACP protocol version", function()
+    local proc = fake_proc({ '{"id":1,"result":{"protocolVersion":2}}\n' })
+    install_process(proc)
+    local agent, backend, failure = Copilot(), AcpBackend()
+    backend:send(agent, Conversation(agent, "project"), function(ok, err)
+      if not ok then failure = err end
+    end)
+    coroutine.yield(0.4)
+    test.equal(failure, "Unsupported ACP protocol version: 2")
+    test.equal(table.concat(proc.writes):find('"method":"session/new"', 1, true), nil)
+    backend:close()
+  end)
+
+  test.it("requires approval and manages ACP terminal output, wait, kill and release", function()
+    local agent, backend = Copilot(), AcpBackend()
+    local conversation = Conversation(agent, core.root_project().path)
+    local state = { pending_requests = {}, response = "" }
+    local replies, approval, starts = {}, nil, 0
+    local terminal_proc = { chunks = { "hello" } }
+    function terminal_proc:read_stdout() return table.remove(self.chunks, 1) or "" end
+    function terminal_proc:wait() return self.code end
+    function terminal_proc:running() return self.code == nil end
+    function terminal_proc:kill() self.code = 137 end
+    process = { REDIRECT_PIPE = real_process.REDIRECT_PIPE,
+      REDIRECT_STDOUT = real_process.REDIRECT_STDOUT, REDIRECT_DISCARD = real_process.REDIRECT_DISCARD,
+      start = function(argv)
+        starts = starts + 1
+        test.same(argv, { "example", "argument with spaces" })
+        return terminal_proc
+      end }
+    backend.respond = function(_, id, result, err)
+      replies[id] = { result = result, err = err }
+      return true
+    end
+    local function request(id, method, params)
+      backend:handle_client_request(agent, conversation,
+        { id = id, method = method, params = params or {} }, state, function(_, _, _, meta)
+          if meta and meta.request then approval = meta.request end
+        end)
+    end
+    request("create", "terminal/create", { command = "example", args = { "argument with spaces" },
+      cwd = core.root_project().path, sessionId = "session" })
+    test.equal(starts, 0)
+    test.not_nil(approval)
+    backend:resolve_approval(agent, conversation, approval, "accept")
+    test.equal(starts, 1)
+    local id = replies.create.result.terminalId
+    request("output", "terminal/output", { terminalId = id, sessionId = "session" })
+    test.equal(replies.output.result.output, "hello")
+    test.equal(replies.output.result.truncated, false)
+    test.equal(replies.output.result.exitStatus, nil)
+    request("wait", "terminal/wait_for_exit", { terminalId = id })
+    test.equal(replies.wait, nil)
+    request("cross", "terminal/output", { terminalId = id, sessionId = "other" })
+    test.not_nil(replies.cross.err)
+    request("kill", "terminal/kill", { terminalId = id })
+    test.not_nil(backend.terminals[id])
+    backend:poll_terminals(agent, conversation)
+    test.equal(replies.wait.result.exitCode, 137)
+    request("final", "terminal/output", { terminalId = id })
+    test.equal(replies.final.result.exitStatus.exitCode, 137)
+    request("release", "terminal/release", { terminalId = id })
+    test.equal(backend.terminals[id], nil)
+    request("missing", "terminal/output", { terminalId = id })
+    test.not_nil(replies.missing.err)
+  end)
+
+  test.it("does not launch a denied client terminal", function()
+    local agent, backend = Copilot(), AcpBackend()
+    local conversation = Conversation(agent, core.root_project().path)
+    local state, approval, response_error = { pending_requests = {}, response = "" }
+    backend.respond = function(_, _, _, err) response_error = err; return true end
+    backend:handle_client_request(agent, conversation, { id = "create", method = "terminal/create",
+      params = { command = "must-not-run", cwd = core.root_project().path } }, state,
+      function(_, _, _, meta) approval = meta.request end)
+    backend:resolve_approval(agent, conversation, approval, "decline")
+    test.equal(response_error, "user denied ACP action")
+    test.equal(next(backend.terminals), nil)
+  end)
+
+  test.it("does not execute a stale approval after cancellation and a new turn", function()
+    local agent, backend = Copilot(), AcpBackend()
+    local conversation = Conversation(agent, core.root_project().path)
+    local state, approval = { pending_requests = {}, response = "" }
+    backend:handle_client_request(agent, conversation, { id = "create", method = "terminal/create",
+      params = { command = "must-not-run", cwd = core.root_project().path } }, state,
+      function(_, _, _, meta) approval = meta.request end)
+    backend:cancel()
+    backend:begin_request()
+    local success, failure
+    backend:resolve_approval(agent, conversation, approval, "accept", function(ok, err)
+      success, failure = ok, err
+    end)
+    test.equal(success, false)
+    test.equal(failure, "ACP action is no longer pending")
+    test.equal(next(backend.terminals), nil)
   end)
 
   test.it("creates a session and streams ACP message chunks", function()
@@ -266,6 +525,8 @@ test.describe("assistant ACP backend", function()
       '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Planning score display improvements"}}}}\n',
       '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"tool_call","toolCallId":"call-1","kind":"read","title":"Viewing project/main.c","rawInput":{"path":"project/main.c"},"status":"pending"}}}\n',
       '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call-1","title":"Viewing project/main.c","status":"completed"}}}\n',
+      '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"tool_call","toolCallId":"exec-1","kind":"execute","title":"Run tests","rawInput":{"command":"make test","justification":"Check the regression."},"status":"pending"}}}\n',
+      '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"exec-1","status":"completed"}}}\n',
       '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}\n',
       '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}\n'
     })
@@ -282,6 +543,8 @@ test.describe("assistant ACP backend", function()
     local md = conversation:to_markdown()
     test.equal(md:find("## Activity", 1, true), nil)
     test.equal(md:find("**Thinking**: Planning score display improvements", 1, true) ~= nil, true)
+    test.ok(md:find("Reason: Check the regression.", 1, true))
+    test.ok(md:find("```sh\nmake test\n```", 1, true))
     test.equal(md:find("Viewing project/main.c", 1, true) ~= nil, true)
     test.equal(md:find("`project/main.c`", 1, true) ~= nil, true)
     test.equal(md:find("(completed)", 1, true) ~= nil, true)
@@ -437,6 +700,65 @@ test.describe("assistant ACP backend", function()
     test.equal(writes:find('"method":"session/set_config_option"', 1, true) ~= nil, true)
     test.equal(writes:find('"configId":"model"', 1, true) ~= nil, true)
     test.equal(writes:find('"value":"b"', 1, true) ~= nil, true)
+  end)
+
+  for _, model_name in ipairs({ "auto", "Auto" }) do
+    test.it("waits for " .. model_name .. " model options before configuring reasoning", function()
+      config.plugins.assistant.reasoning_effort = "low"
+      local models = { id = "model", type = "select", category = "model", currentValue = "other",
+        options = { { name = "Auto", value = "auto" }, { name = "Other", value = "other" } } }
+      local reasoning = { id = "thinking", type = "select", category = "thought_level", currentValue = "low",
+        options = { { name = "Low", value = "low" } } }
+      local selected = { id = "model", type = "select", category = "model", currentValue = "auto", options = models.options }
+      local proc = fake_proc({
+        jsonutil.encode({ id = 1, result = { protocolVersion = 1, agentCapabilities = {} } }) .. "\n",
+        jsonutil.encode({ id = 2, result = { sessionId = "auto-session", configOptions = { models, reasoning } } }) .. "\n",
+        jsonutil.encode({ id = 3, result = { configOptions = { selected } } }) .. "\n",
+        '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"ok"}}}}\n',
+        '{"id":4,"result":{"stopReason":"end_turn"}}\n'
+      })
+      install_process(proc)
+      local agent, backend = Copilot(), AcpBackend()
+      agent.model = model_name
+      agent.reasoning_effort, agent.reasoning_effort_inherited = "low", true
+      local conversation = Conversation(agent, "project")
+      conversation:add("user", "hello", { autosave = false })
+      local done
+      backend:send(agent, conversation, function(ok, _, _, meta) if meta and meta.done then done = ok end end)
+      coroutine.yield(0.4)
+      local writes = table.concat(proc.writes)
+      test.ok(writes:find('"configId":"model"', 1, true))
+      test.ok(writes:find('"value":"auto"', 1, true))
+      test.equal(writes:find('"configId":"thinking"', 1, true), nil)
+      test.equal(agent:display_reasoning_effort(), nil)
+      test.equal(done, true)
+      backend:close()
+    end)
+  end
+
+  test.it("uses the provider reasoning default for Auto instead of inherited effort", function()
+    local models = { id = "model", type = "select", category = "model", currentValue = "auto",
+      options = { { name = "Auto", value = "auto" } } }
+    local reasoning = { id = "thinking", type = "select", category = "thought_level", currentValue = "medium",
+      options = { { name = "Low", value = "low" }, { name = "Medium", value = "medium" } } }
+    local proc = fake_proc({
+      jsonutil.encode({ id = 1, result = { agentCapabilities = {} } }) .. "\n",
+      jsonutil.encode({ id = 2, result = { sessionId = "auto-session", configOptions = { models, reasoning } } }) .. "\n",
+      jsonutil.encode({ id = 3, result = { configOptions = { models, reasoning } } }) .. "\n",
+      '{"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"ok"}}}}\n',
+      '{"id":4,"result":{"stopReason":"end_turn"}}\n'
+    })
+    install_process(proc)
+    local agent, backend = Copilot(), AcpBackend()
+    agent.model, agent.reasoning_effort, agent.reasoning_effort_inherited = "Auto", "low", true
+    local conversation = Conversation(agent, "project")
+    conversation:add("user", "hello", { autosave = false })
+    backend:send(agent, conversation, function() end)
+    coroutine.yield(0.4)
+    test.equal(table.concat(proc.writes):find('"configId":"thinking"', 1, true), nil)
+    test.equal(agent:display_reasoning_effort(), "medium")
+    test.equal(conversation.reasoning_effort, "medium")
+    backend:close()
   end)
 
   test.it("sets ACP thought level before sending a prompt", function()
@@ -601,7 +923,7 @@ test.describe("assistant ACP backend", function()
 
   test.it("creates a fresh ACP session when a persisted session is missing after restart", function()
     local proc = fake_proc({
-      '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}\n',
+      '{"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":{"loadSession":true}}}\n',
       '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"Session stale-session not found"}}\n',
       '{"jsonrpc":"2.0","id":3,"result":{"sessionId":"session-2"}}\n',
       '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session-2","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"continued"}}}}\n',

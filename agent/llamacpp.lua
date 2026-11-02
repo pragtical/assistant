@@ -35,4 +35,12 @@ function LlamaCpp:new(options)
   self.super.new(self, options)
 end
 
+---Disable template-controlled thinking for the auxiliary title request only.
+function LlamaCpp:build_title_payload(prompt)
+  local payload = LlamaCpp.super.build_title_payload(self, prompt)
+  payload.reasoning_effort = "none"
+  payload.chat_template_kwargs = { enable_thinking = false }
+  return payload
+end
+
 return LlamaCpp

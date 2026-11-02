@@ -12,6 +12,9 @@ local Object = require "core.object"
 ---@field super core.object
 local Backend = Object:extend()
 
+Backend.QUEUED_CONTINUATION = "Continue the task, taking the newly queued user messages into account. "
+  .. "Follow any changes of direction or requests to stop instead of continuing outdated work."
+
 ---Create a new instance.
 ---@param name string|nil
 function Backend:new(name)

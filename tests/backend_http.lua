@@ -1203,6 +1203,34 @@ test.describe("assistant http backend", function()
     test.equal(conversation.messages[3].message, "keep me")
   end)
 
+  test.it("preserves history and diagnoses reasoning-only compaction responses", function()
+    local old_post = http.post
+    local requests, sent = 0
+    http.post = function(_, _, _, options)
+      requests = requests + 1
+      sent = json.decode(options.body)
+      options.on_done(true, nil, {
+        choices = { { message = { content = "", reasoning_content = "private thought" }, finish_reason = "stop" } }
+      }, { status = 200 })
+    end
+    local agent = Ollama({ reasoning_effort = "high", options = { max_tokens = 4096 } })
+    local conversation = Conversation(agent, "project")
+    conversation:add("user", "preserve this request", { autosave = false })
+    local count, failure = #conversation.messages
+    HttpBackend():local_compact(agent, conversation, function(ok, err)
+      if not ok then failure = err end
+    end)
+    http.post = old_post
+    test.equal(requests, 1)
+    test.equal(sent.reasoning_effort, "high")
+    test.equal(sent.max_tokens, 4096)
+    test.equal(#conversation.messages, count)
+    test.equal(conversation.local_compaction, nil)
+    test.ok(failure:find("finish reason: stop", 1, true))
+    test.ok(failure:find("reasoning present: true", 1, true))
+    test.equal(failure:find("private thought", 1, true), nil)
+  end)
+
   test.it("executes approved chat-completions tool calls before final response", function()
     local restore_background_threads = run_background_threads_immediately()
     local old_post = http.post
@@ -1340,7 +1368,7 @@ test.describe("assistant http backend", function()
     restore_background_threads()
     local markdown = conversation:to_markdown()
     test.equal(markdown:find("## Activity", 1, true), nil)
-    test.equal(markdown:find("**Running command**: `make test`", 1, true) ~= nil, true)
+    test.equal(markdown:find("```sh\nmake test\n```", 1, true) ~= nil, true)
     test.equal(markdown:find("in `project`", 1, true) ~= nil, true)
     test.equal(markdown:find("(completed)", 1, true), nil)
   end)
@@ -1509,7 +1537,7 @@ test.describe("assistant http backend", function()
     http.post = old_post
     restore_background_threads()
     local markdown = conversation:to_markdown()
-    test.equal(markdown:find("**Running command**: `make test` in `project` (failed)", 1, true) ~= nil, true)
+    test.equal(markdown:find("**Running command** in `project` (failed):\n\n```sh\nmake test\n```", 1, true) ~= nil, true)
     test.equal(markdown:find("(completed)", 1, true), nil)
   end)
 

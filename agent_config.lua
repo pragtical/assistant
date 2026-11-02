@@ -12,7 +12,7 @@ local config = require "core.config"
 ---@field host? string ACP TCP host.
 ---@field port? integer ACP TCP port.
 ---@field keep_alive? string Provider keep-alive value for capable agents.
----@field reasoning_effort? "none"|"low"|"medium"|"high" Agent reasoning effort.
+---@field reasoning_effort? "none"|"low"|"medium"|"high"|"max" Agent reasoning effort.
 ---@field strict_tools? boolean Enable provider strict tool-schema validation when supported.
 
 local agent_config = {}
@@ -56,7 +56,7 @@ local DEFAULTS = {
     port = 0
   },
   copilot = {
-    model = "",
+    model = "auto",
     command = "copilot"
   },
   anthropic = {
@@ -65,7 +65,7 @@ local DEFAULTS = {
     api_key_env = "ANTHROPIC_API_KEY"
   },
   deepseek = {
-    model = "deepseek-chat",
+    model = "deepseek-flash",
     base_url = "https://api.deepseek.com",
     api_key_env = "DEEPSEEK_API_KEY"
   },
@@ -73,6 +73,11 @@ local DEFAULTS = {
     model = "deepseek-v4-pro",
     base_url = "https://api.deepseek.com/anthropic",
     api_key_env = "DEEPSEEK_API_KEY"
+  },
+  kimi = {
+    model = "kimi-k3.1-pro",
+    base_url = "https://api.moonshot.ai",
+    api_key_env = "MOONSHOT_API_KEY"
   }
 }
 
@@ -180,6 +185,19 @@ local AGENT_SPECS = {
       { label = "API Key Environment", path = "api_key_env", type = "string", default = DEFAULTS.deepseek_anthropic.api_key_env },
       { label = "API Key", path = "api_key", type = "string" },
       { label = "Reasoning Effort", path = "reasoning_effort", type = "selection", values = REASONING_EFFORT_VALUES }
+    }
+  },
+  {
+    key = "kimi",
+    name = "Kimi",
+    fields = {
+      { label = "Model", path = "model", type = "string", default = DEFAULTS.kimi.model },
+      { label = "Base URL", path = "base_url", type = "string", default = DEFAULTS.kimi.base_url },
+      { label = "API Key Environment", path = "api_key_env", type = "string", default = DEFAULTS.kimi.api_key_env },
+      { label = "API Key", path = "api_key", type = "string" },
+      { label = "Reasoning Effort", path = "reasoning_effort", type = "selection", values = {
+        { "Default", "" }, { "Low", "low" }, { "High", "high" }, { "Max", "max" }
+      } }
     }
   }
 }

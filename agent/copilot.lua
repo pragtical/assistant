@@ -10,9 +10,16 @@ function Copilot:new(options)
   options = options or {}
   options.name = options.name or "copilot"
   options.display_name = options.display_name or "GitHub Copilot"
+  options.model = options.model or "auto"
   options.command = options.command or { "copilot", "--acp", "--stdio" }
   options.transport = options.transport or "stdio"
   Acp.new(self, options)
+end
+
+---Auto's reasoning capabilities are unknown until Copilot reports session options.
+function Copilot:display_reasoning_effort()
+  if self.model:lower() == "auto" and self.acp_session_reasoning_effort == nil then return nil end
+  return Copilot.super.display_reasoning_effort(self)
 end
 
 ---Handle configure provider.

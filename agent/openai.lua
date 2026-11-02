@@ -127,7 +127,7 @@ end
 ---@param prompt string
 ---@return table payload
 function OpenAI:build_title_payload(prompt)
-  return {
+  local payload = {
     model = self.model,
     input = {
       {
@@ -141,6 +141,36 @@ function OpenAI:build_title_payload(prompt)
     top_p = self.options.top_p_sampling,
     max_output_tokens = 32
   }
+  local model = self.model:lower()
+  model = model:match("^ft:([^:]+)") or model
+  local effort = self.model_metadata and self.model_metadata.title_reasoning_effort
+  if effort == nil and not model:find("chat", 1, true) then
+    if model:match("^gpt%-5") then
+      if model:find("pro", 1, true) then
+        effort = model:match("^gpt%-5%.") and "medium" or "high"
+      elseif model:find("codex", 1, true) then
+        effort = "low"
+      else
+        effort = model:match("^gpt%-5%.") and "none" or "minimal"
+      end
+    elseif model:match("^gpt%-6") then
+      effort = "low"
+    elseif model:match("^o[134]") then
+      -- These models cannot turn reasoning off; do not apply sampling controls.
+      if not model:find("pro", 1, true) and not model:match("^o1%-mini")
+        and not model:find("preview", 1, true) then effort = "low" end
+      payload.max_output_tokens = 4096
+      payload.temperature, payload.top_p = nil, nil
+    end
+  end
+  if type(effort) == "string" then
+    payload.reasoning = { effort = effort }
+    if effort ~= "none" then
+      payload.max_output_tokens = 4096
+      payload.temperature, payload.top_p = nil, nil
+    end
+  end
+  return payload
 end
 
 ---Return the provider request field used for output token limits.

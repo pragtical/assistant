@@ -495,6 +495,7 @@ function Anthropic:build_title_payload(prompt)
   return {
     model = self.model,
     max_tokens = 32,
+    thinking = { type = "disabled" },
     system = self:get_title_instructions(),
     messages = {
       {

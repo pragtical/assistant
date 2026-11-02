@@ -1,5 +1,13 @@
 package.path = "./?.lua;./?/init.lua;" .. package.path
 
+for _, name in ipairs({ "web.browser", "web.runtime", "web.setup", "web.sha256", "ui.websearchsetup",
+  "backend.acp_elicitation", "backend.appserver_session", "ui.codexcontrols", "ui.acpinteraction", "ui.acpconfigdialog" }) do
+  local module_name = name
+  package.preload["plugins.assistant." .. module_name] = function()
+    return dofile((module_name:gsub("%.", "/")) .. ".lua")
+  end
+end
+
 local assistant_test_temp_counter = 0
 
 rawset(_G, "assistant_test_temp_path", function(name)
@@ -27,6 +35,10 @@ end
 
 package.preload["plugins.assistant.agent.openai"] = function()
   return dofile("agent/openai.lua")
+end
+
+package.preload["plugins.assistant.agent.kimi"] = function()
+  return dofile("agent/kimi.lua")
 end
 
 package.preload["plugins.assistant.agent.codex"] = function()

@@ -54,6 +54,7 @@ end
 test.describe("assistant tools", function()
   local old_allow_any_read_path
   local old_web_search_url
+  local old_web_search_provider
   local old_web_search_query_param
   local old_web_search_results_path
   local old_web_timeout_ms
@@ -62,6 +63,8 @@ test.describe("assistant tools", function()
   local old_yield_ui
 
   test.before_each(function()
+    old_web_search_provider = config.plugins.assistant.web_search_provider
+    config.plugins.assistant.web_search_provider = "http"
     old_allow_any_read_path = config.plugins.assistant.allow_any_read_path
     old_web_search_url = config.plugins.assistant.web_search_url
     old_web_search_query_param = config.plugins.assistant.web_search_query_param
@@ -126,7 +129,7 @@ test.describe("assistant tools", function()
     )
     test.equal(
       exec_tool.compact_activity_markdown({ name = "exec_command", arguments = { cmd = "make test", workdir = "project" } }, "running", ""),
-      "**Running command**: `make test` in `project` (running)"
+      "**Running command** in `project` (running):\n\n```sh\nmake test\n```"
     )
     test.equal(
       patch_tool.compact_activity_markdown({ arguments = { patch = "*** Begin Patch\n*** Update File: main.c\n@@\n-old\n+new\n*** End Patch" } }, "completed", ""),
@@ -205,6 +208,7 @@ test.describe("assistant tools", function()
   end)
 
   test.after_each(function()
+    config.plugins.assistant.web_search_provider = old_web_search_provider
     config.plugins.assistant.allow_any_read_path = old_allow_any_read_path
     config.plugins.assistant.web_search_url = old_web_search_url
     config.plugins.assistant.web_search_query_param = old_web_search_query_param
@@ -218,6 +222,50 @@ test.describe("assistant tools", function()
 
   test.it("reads project files", function()
     test.equal(read_fixture(root .. PATHSEP .. "sample.txt"), "alpha\nbeta\n")
+  end)
+
+  test.it("renders multiline commands as shell code without breaking embedded fences", function()
+    local agent = tools.register_agent_tools(Ollama())
+    local tool = agent.tools.exec_command
+    local call = { name = "exec_command", arguments = { cmd = "cd project\nSDL_VIDEO_DRIVER=dummy pragtical test tests" } }
+    local compact = tool.compact_activity_markdown(call, "running")
+    test.ok(compact:find("```sh\n" .. call.arguments.cmd .. "\n```", 1, true))
+    local verbose = tool.activity_markdown(call, "running")
+    test.ok(verbose:find("```sh\n" .. call.arguments.cmd .. "\n```", 1, true))
+    call.arguments.cmd = "printf '%s\\n' '```'"
+    test.ok(tool.compact_activity_markdown(call):find("````sh\n", 1, true))
+  end)
+
+  test.it("shows explicit command reasons in compact and verbose activity", function()
+    local tool = tools.register_agent_tools(Ollama()).tools.exec_command
+    local call = { name = "exec_command", arguments = { cmd = "make test", justification = "  Verify the changes.  " } }
+    for _, renderer in ipairs({ tool.compact_activity_markdown, tool.activity_markdown }) do
+      local text = renderer(call, "running")
+      test.ok(text:find("Reason: Verify the changes.", 1, true))
+      test.ok(text:find("```sh\nmake test\n```", 1, true))
+      call.arguments.justification = "\n "
+      test.equal(renderer(call):find("Reason:", 1, true), nil)
+      call.arguments.reason = "Check the regression."
+      test.ok(renderer(call):find("Reason: Check the regression.", 1, true))
+      call.arguments.reason = nil
+      call.arguments.justification = { invalid = true }
+      test.equal(renderer(call):find("Reason:", 1, true), nil)
+      call.arguments.justification = "  Verify the changes.  "
+    end
+  end)
+
+  test.it("shows web transport before tool arguments in approval prompts", function()
+    local body = "Tool: web_search\nArguments:\n{}"
+    test.equal(tools.approval_body("web_search", body), "Web transport: HTTP\n\n" .. body)
+    config.plugins.assistant.web_search_provider = "browser"
+    local old_channel, old_engine = config.plugins.assistant.web_browser_channel, config.plugins.assistant.web_browser_engine
+    config.plugins.assistant.web_browser_channel, config.plugins.assistant.web_browser_engine = "chromium", "google"
+    local rendered = tools.approval_body("web_search", body)
+    test.ok(rendered:find("Web transport: Browser (chromium, google)\n\nTool:", 1, true) == 1)
+    test.ok(rendered:find("public third-party", 1, true))
+    test.ok(tools.approval_body("web_fetch", body):find("Web transport: Browser (chromium)", 1, true) == 1)
+    test.equal(tools.approval_body("read", body), body)
+    config.plugins.assistant.web_browser_channel, config.plugins.assistant.web_browser_engine = old_channel, old_engine
   end)
 
   test.it("creates, searches, retrieves, updates, and forgets memories", function()

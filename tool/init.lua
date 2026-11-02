@@ -70,7 +70,11 @@ Tool.LARGE_ARGUMENT_KEYS = {
 ---@param language string|nil
 ---@return string
 function Tool.fenced(text, language)
-  return "```" .. (language or "text") .. "\n" .. tostring(text or "") .. "\n```"
+  text = tostring(text or "")
+  local length = 3
+  for run in text:gmatch("`+") do length = math.max(length, #run + 1) end
+  local fence = string.rep("`", length)
+  return fence .. (language or "text") .. "\n" .. text .. "\n" .. fence
 end
 
 ---Return a concise display form for a status.
@@ -196,6 +200,20 @@ function Tool.result_text(result)
     return tostring(result.text or result.message or "")
   end
   return tostring(result or "")
+end
+
+---Return an explicitly supplied command explanation, never inferred reasoning.
+---@param arguments table|nil
+---@return string|nil
+function Tool.command_reason(arguments)
+  if type(arguments) ~= "table" then return nil end
+  for _, key in ipairs({ "justification", "reason" }) do
+    local value = arguments[key]
+    if type(value) == "string" then
+      value = value:match("^%s*(.-)%s*$")
+      if value ~= "" then return value end
+    end
+  end
 end
 
 ---Return the first lines from a text value.
@@ -350,7 +368,11 @@ function Tool:activity_markdown(call, status, result, context)
   local lines = { label, "", "Tool: `" .. tostring(self.name or (call and call.name) or "unknown") .. "`" }
   local args = call and call.arguments or {}
   if type(args) == "table" then
-    if args.cmd or args.command then table.insert(lines, "Command: `" .. tostring(args.cmd or args.command) .. "`") end
+    if args.cmd or args.command then
+      local reason = Tool.command_reason(args)
+      if reason then table.insert(lines, "Reason: " .. reason .. "\n") end
+      table.insert(lines, "Command:\n\n" .. Tool.fenced(args.cmd or args.command, "sh") .. "\n")
+    end
     if args.workdir or args.cwd then table.insert(lines, "Cwd: `" .. tostring(args.workdir or args.cwd) .. "`") end
     if args.path then table.insert(lines, "Path: " .. Tool.file_link_or_ticked(args.path, context)) end
     if args.directory then table.insert(lines, "Directory: " .. Tool.relative_path_or_ticked(args.directory, context)) end

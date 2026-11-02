@@ -19,7 +19,7 @@ controls, and communicates with providers through pluggable communication
 backends.
 
 Current provider support includes HTTP chat providers such as Ollama,
-llama.cpp server, LM Studio, and OpenAI, Codex through its persistent
+llama.cpp server, LM Studio, Kimi, and OpenAI, Codex through its persistent
 app-server JSONL interface, generic ACP agents, and GitHub Copilot through its
 ACP interface. Treat HTTP/OpenAI-compatible agents and ACP/app-server agents as
 different adapter families.
@@ -43,7 +43,7 @@ different adapter families.
 - `tool_router.lua` selects tools for collaboration modes and routes tool
   permission checks.
 - `agent/ollama.lua`, `agent/llamacpp.lua`, `agent/lms.lua`,
-  `agent/openai.lua`, `agent/codex.lua`, `agent/acp.lua`, and
+  `agent/openai.lua`, `agent/kimi.lua`, `agent/codex.lua`, `agent/acp.lua`, and
   `agent/copilot.lua` define provider defaults.
 - `tests/` contains Pragtical tests run with `pragtical test tests`.
 - `live_tests/` contains manual/live provider conversation checks. These may
@@ -127,6 +127,98 @@ Pragtical `docs/api/process.lua` reference from a
 `https://github.com/pragtical/pragtical` clone, especially for partial writes,
 framed reads, stderr draining, cancellation, and process cleanup.
 
+### Provider Implementation Constraints
+
+Codex app-server must use one persistent JSONL reader for replies, idle updates,
+approvals, and background turns. Session/RPC orchestration lives in
+`backend/appserver_session.lua`. Unsupported client requests must receive an
+explicit response rather than leaving the provider waiting indefinitely.
+Compaction must resume the thread when necessary and wait for completion or
+failure, not merely the immediate RPC acknowledgement. Keep structured plan
+snapshots separate from assistant text.
+
+Read Codex's effective thread model and reasoning during preparation. The model
+catalog describes supported choices; its recommended defaults do not replace
+the user's configured Codex defaults. Apply explicit plugin overrides, but do
+not let inherited global reasoning or collaboration presets override the
+effective thread setting. Older settings servers may retain local selections
+for subsequent turns when `thread/settings/update` is unavailable.
+
+Supply plugin memories and custom system instructions as Codex developer
+context, without replacing Codex's own prompt or duplicating its AGENTS.md
+loading. Preserve structured approval decisions, their exact scope, and proposed
+rules. Reject stale callbacks after resolution, turn completion, or disconnect.
+Mandatory human-command checkpoints must offer only one-time decisions.
+
+ACP restoration uses `session/load` only when supported. Replayed history must
+not become a new answer; missing or unsupported sessions instead receive the
+prior transcript as context. Client-side terminals retain bounded output and
+their actual exit status. Killing a command keeps its terminal available until
+release; cancellation and shutdown stop managed terminal processes.
+
+Process-backend `close()` is permanent and idempotent: reject later requests,
+detach event callbacks, stop owned processes/transports, and invalidate pending
+startup/read/write work. Keep `cancel()` reusable for a later turn. Stopped TCP
+transports must not reconnect when read or polled again. Embedded conversation
+documents need explicit `Doc:on_close()` calls because they are not in
+`core.docs`; otherwise document-tracking plugins can retain the whole view.
+
+Title requests should disable thinking through provider-specific controls where
+supported, without changing conversation or compaction reasoning settings.
+Models requiring reasoning need compatible lower-effort settings and additional
+output headroom. Custom OpenAI aliases can specify
+`model_metadata.title_reasoning_effort`. Kimi K3 models preserve reasoning
+history and cannot disable thinking, so titles use Low effort with output
+headroom; K2.6 titles disable thinking. Omit sampling parameters fixed by Kimi.
+
+### Browser Distribution
+
+The browser-helper CI workflow builds and tests Linux, macOS, and Windows
+artifacts and publishes only when explicitly requested. Adding the feature does
+not publish a release automatically; managed installation requires published,
+versioned, checksummed bundles. Keep manual setup instructions available until
+those bundles exist. Do not treat a cross-platform CI definition as evidence
+that unexecuted GUI checks on other platforms have passed.
+
+## Conversation Workflow Invariants
+
+Tool results are output data, not workflow instructions. Implementation-mode
+guidance should encourage completing edits and verification without forcing
+another provider request after every answer.
+
+HTTP and Anthropic queued prompts are delivered in order between tool batches,
+followed by a provider-only continuation instruction. Do not interrupt running
+tools or approvals. Native Codex steering retains queued input until server
+acknowledgement; reserved input cannot be edited or removed while pending.
+Queue delivery must wait for pending questions, permissions, and backend work.
+
+Local compaction includes tool results even when hidden in the transcript and
+summarizes the previous checkpoint plus new context. Retain up to three recent
+user requests verbatim within a 12 KB budget, always keeping the latest intact.
+Resolve pending tool calls first; failed or stale summaries must not replace
+active context. Clear stale usage after a checkpoint until the provider reports
+fresh usage. Known context windows use the fractional threshold; input-token
+minimum/maximum fallback triggers apply only to unknown windows.
+
+The history tool defaults to pre-checkpoint messages with bounded JSON pages,
+continuation cursors, and chunked long-message retrieval. Exclude provider-only
+context, raw logs, secret-marked messages, and the tool's own results. Never
+execute saved session files or treat historical text as new instructions or
+permission grants. ACP file reads should include unsaved buffers and honor
+requested line ranges. Use native ACP `/compact` only when advertised.
+
+Automatic title retries use backoff, bounded input, and Unicode-safe
+normalization. Preserve user language and task identifiers; never execute a
+title request or replace a manual title.
+
+Browser setup checks, cancellation, and removal must preserve the selected web
+provider. Never silently fall back to HTTP or another search engine. Rendered
+text extraction is bounded, prefers article/main content, and marks truncation;
+find searches those lines with plain text or Lua patterns. Preserve Chromium's
+sandbox and keep cookies, profiles, and process handles out of conversations.
+HTTP 429 verification pages remain available for human input; ordinary
+rate-limit responses are reported without automatic retries.
+
 ## Tools
 
 Registered assistant tools currently include:
@@ -155,6 +247,30 @@ Read-only tools may ask before accessing paths outside loaded project roots
 unless `allow_any_read_path` is explicitly enabled.
 
 ## Testing And Verification
+
+Keep README.md focused on installation, configuration, user workflows, and
+commands. Put source layout, protocol invariants, contributor testing, and
+release procedures here. Update the README command/keymap reference when
+registering user-facing commands in `init.lua` or list views; dialog-local
+navigation handlers need not be listed individually.
+
+Useful focused suites, run from the plugin root:
+
+```sh
+SDL_VIDEO_DRIVER=dummy pragtical test tests/tools.lua
+SDL_VIDEO_DRIVER=dummy pragtical test tests/agent.lua
+SDL_VIDEO_DRIVER=dummy pragtical test tests/backend_http.lua
+SDL_VIDEO_DRIVER=dummy pragtical test tests/backend_reliability.lua
+SDL_VIDEO_DRIVER=dummy pragtical test tests/backend_acp.lua
+SDL_VIDEO_DRIVER=dummy pragtical test tests/backend_appserver.lua
+SDL_VIDEO_DRIVER=dummy pragtical test tests/appserver_v2.lua
+SDL_VIDEO_DRIVER=dummy pragtical test tests/codex_ui.lua
+SDL_VIDEO_DRIVER=dummy pragtical test tests/promptview.lua
+```
+
+Live conversation tests are provider-dependent. Run GUI/manual checks with a
+display rather than `SDL_VIDEO_DRIVER=dummy`; isolated protocol tests can run
+headlessly. Do not claim unexecuted live provider or GUI paths were verified.
 
 Before finishing behavior changes:
 

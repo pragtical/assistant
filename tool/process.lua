@@ -38,6 +38,13 @@ local function process_compact_activity(call, status)
   local args = call and call.arguments or {}
   local command = command_text(call)
   local cwd = tostring(args.workdir or args.cwd or "")
+  if (call and call.name == "exec_command") or args.cmd then
+    local heading = "**Running command**"
+    if cwd ~= "" then heading = heading .. " in " .. Tool.ticked(cwd) end
+    local reason = Tool.command_reason(args)
+    return heading .. Tool.status_suffix(status) .. ":\n\n"
+      .. (reason and ("Reason: " .. reason .. "\n\n") or "") .. Tool.fenced(command, "sh")
+  end
   local line = "**Running command**: " .. (Tool.ticked(command) ~= "" and Tool.ticked(command) or "`command`")
   if cwd ~= "" then line = line .. " in " .. Tool.ticked(cwd) end
   return line .. Tool.status_suffix(status)
@@ -303,7 +310,7 @@ processtools.tools = {
       { name = "yield_time_ms", description = "How long to wait for output before returning a session_id.", type = "number", required = false },
       { name = "max_output_tokens", description = "Maximum output bytes to return before truncating.", type = "number", required = false },
       { name = "sandbox_permissions", description = "Optional permission request hint.", type = "string", required = false },
-      { name = "justification", description = "Optional reason for elevated permissions.", type = "string", required = false },
+      { name = "justification", description = "Optional concise explanation of why this command is needed, including any request for elevated permissions. Shown to the user.", type = "string", required = false },
       {
         name = "prefix_rule",
         description = "Optional command prefix tokens for session approval.",

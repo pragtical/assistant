@@ -130,6 +130,7 @@ function DeepSeekAnthropic:build_title_payload(prompt)
   local payload = DeepSeekAnthropic.super.build_title_payload(self, prompt)
   payload.thinking = { type = "disabled" }
   payload.output_config = nil
+  payload.max_tokens = 256
   return payload
 end
 

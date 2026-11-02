@@ -18,6 +18,7 @@ local CONNECT_RETRY_DELAY = 0.05
 ---@field public next_attempt number
 ---@field public last_error string | nil
 ---@field public state '"resolving"' | '"connecting"' | '"ready"' | '"failed"'
+---@field public closed boolean
 ---@field super core.object
 local TcpTransport = Object:extend()
 
@@ -56,6 +57,7 @@ end
 ---Create a new instance.
 ---@param options table
 function TcpTransport:new(options)
+  self.closed = false
   self.kind = "tcp"
   self.proc = nil
   self.socket = nil
@@ -107,7 +109,7 @@ end
 
 ---Update update.
 function TcpTransport:update()
-  if self.startup_ok or self.startup_error then
+  if self.closed or self.startup_ok or self.startup_error then
     return
   end
 
@@ -207,7 +209,7 @@ end
 ---@return boolean
 function TcpTransport:is_starting()
   self:update()
-  return not self.startup_ok and not self.startup_error
+  return not self.closed and not self.startup_ok and not self.startup_error
 end
 
 ---Write write.
@@ -215,6 +217,7 @@ end
 ---@return integer? written
 ---@return string? errmsg
 function TcpTransport:write(data)
+  if self.closed then return nil, self.startup_error or "tcp transport is stopped" end
   self:update()
   if not self.socket then
     return nil, self.startup_error or "tcp transport is still starting"
@@ -230,6 +233,7 @@ end
 ---@return string? data
 ---@return string? errmsg
 function TcpTransport:read(amount)
+  if self.closed then return nil, self.startup_error or "tcp transport is stopped" end
   self:update()
   if not self.socket then
     return nil, self.startup_error or "tcp transport is still starting"
@@ -266,12 +270,15 @@ end
 
 ---Handle stop.
 function TcpTransport:stop()
+  self.closed = true
+  self.startup_ok = false
+  self.address = nil
   if self.socket then
     self.socket:close()
     self.socket = nil
   end
   if self.proc then
-    self.proc:kill()
+    if self.proc:running() then self.proc:kill() end
     self.proc = nil
   end
 end

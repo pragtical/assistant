@@ -2,89 +2,67 @@
 
 **Warning: still work in progress.**
 
-Pragtical Assistant is a Pragtical plugin for AI-assisted coding conversations.
-It provides an editor-native conversation view, project-scoped context,
-provider integrations, and a guarded tool layer for coding agents.
+Pragtical Assistant brings AI-assisted coding conversations into the editor,
+with project context, guarded tools, and local conversation history.
 
 ## Features
 
-- Conversation UI with rendered Markdown transcript and Markdown prompt editor.
-- Prompt helpers for inserting files or project files/directories directly into
-  the conversation prompt.
-- Project-local sessions, memories, raw provider logs, and protocol logs.
-- Provider adapters for Ollama, llama.cpp server, LM Studio, OpenAI, Codex, ACP,
-  and GitHub Copilot.
-- HTTP chat and OpenAI Responses support with streaming, tool calling, local
-  compaction, optional reasoning effort, model metadata refresh, and generated
-  conversation titles.
-- Persistent app-server/ACP style backends for agent protocols.
-- Collaboration modes for planning and implementation, with different tool
-  availability and approval behavior.
-- Async prompt queueing and streamed transcript updates.
-- Compact activity rendering by default, with optional verbose activity/tool
-  transcript output for debugging.
+- Markdown conversations and a Markdown-highlighted prompt editor.
+- Ollama, llama.cpp server, LM Studio, OpenAI, Anthropic, DeepSeek, Kimi,
+  Codex app-server, and ACP agents including GitHub Copilot.
+- Streaming responses, planning and implementation modes, and inline questions
+  and permissions with keyboard and mouse controls.
+- Project-local sessions and memories, generated titles, context compaction,
+  and access to earlier conversation history after compaction.
+- Prompt queueing, sent-prompt history, and file/project-path insertion.
+- Optional browser-based web search and page reading.
 
 ## Tools
 
-Registered assistant tools currently include:
+Available tools depend on the provider, model, and collaboration mode:
 
 - Files: `read`, `search`, `list`, `file_info`, `write`, `edit`, `apply_patch`
 - Process: `exec_command`, `write_stdin`, `exec_status`, `send_eof`,
   `interrupt_exec`, `close_exec`
 - Web: `web_fetch`, `web_search`, `web_find`
 - Git: `git_status`, `git_diff`
-- Interaction: `tool_catalog`, `time`, `update_plan`, `request_user_input`
-
-For non-GPT implementation models, the plugin advertises `write` and `edit`.
-For models whose name contains `gpt`, it advertises `apply_patch` instead of
-`write` and `edit`.
+- Interaction: `conversation_history`, `tool_catalog`, `time`, `update_plan`,
+  `request_user_input`
 
 ## Project Context
 
-New conversations start with a system role message for the current project.
-When present, project instructions are read from `AGENTS.md`. Runtime
-environment context is sent as a separate provider-only message and refreshed
-before provider requests.
+Conversations include project instructions from `AGENTS.md`, project-local
+memories, and current environment information. Saved conversations and memories
+are stored under `.pragtical/assistant/sessions/` and
+`.pragtical/assistant/memories/` respectively.
 
-Project-local state is stored under:
+Optional raw and protocol logs help troubleshoot provider issues. These can
+contain prompts, paths, and generated code; review them before sharing.
 
-```
-.pragtical/assistant/
-```
+## Configuration
 
-Important subdirectories and files:
+Open Tools > Assistant > Configure Assistant, or run `assistant:configure`.
+Agent Settings contains provider-specific model, endpoint, command,
+authentication, and reasoning options.
 
-- `sessions/`: saved conversations
-- `memories/`: project-local assistant memories
-- raw/protocol logs: per-conversation troubleshooting data when logging is
-  enabled
-
-## Configuration Highlights
-
-The plugin is configured through `config.plugins.assistant`.
-
-Common options:
+The plugin is configured through `config.plugins.assistant`. Common options:
 
 - `agent`: default provider (`ollama`, `llamacpp`, `lms`, `openai`, `codex`,
-  `acp`, `copilot`, `anthropic`, `deepseek`, or `deepseek_anthropic`)
-- `agents`: per-agent provider configuration, set programmatically with
+  `acp`, `copilot`, `anthropic`, `deepseek`, `deepseek_anthropic`, or `kimi`)
+- `agents`: per-agent settings, also configurable with
   `assistant.configure_agent(name, options)`
-- `stream`: enable streaming responses
-- `reasoning_effort`: `none`, `low`, `medium`, or `high`
-- `send_max_tokens` and `send_max_tokens_amount`
-- `compact_tool_results`, `compact_tool_history`, `auto_compact`
-- `verbose_tool_calling`, `verbose_activity`
-- `reasoning_activity_messages`
-- `generate_conversation_titles`
-- `confirm_writes`
-- `allow_any_read_path`
+- `stream`: streaming responses
+- `reasoning_effort`: global reasoning preference; provider options may differ
+- `send_max_tokens`, `send_max_tokens_amount`: output limits
+- `compact_tool_results`, `compact_tool_history`, `auto_compact`: context use
+- `verbose_tool_calling`, `verbose_activity`: detailed transcript output
+- `reasoning_activity_messages`: show reasoning activity when available
+- `generate_conversation_titles`: automatic conversation titles
+- `confirm_writes`, `allow_any_read_path`: tool permissions
 - `web_search_url`, `web_search_query_param`, `web_timeout_ms`,
-  `web_allow_hosts`
+  `web_allow_hosts`: HTTP web settings
 
-Use Tools > Assistant > Configure Assistant, or `assistant:configure`, to open
-the settings UI. Agent Settings contains provider-specific model, endpoint,
-command, authentication, and reasoning options. These settings can also be
-configured from user init code, for example:
+Settings can also be configured from user init code:
 
 ```lua
 local assistant = require "plugins.assistant"
@@ -99,79 +77,161 @@ assistant.configure_agent("acp", {
   command = "some-acp-agent",
   transport = "stdio"
 })
+
+assistant.configure_agent("kimi", {
+  model = "kimi-k3.1-pro",
+  api_key_env = "MOONSHOT_API_KEY",
+  reasoning_effort = "low"
+})
 ```
 
-Local providers do not receive API keys unless their agent configuration
-explicitly opts into API key authentication.
+Local providers do not receive API keys unless explicitly configured to use
+API key authentication. Kimi uses `https://api.moonshot.ai`; set
+`MOONSHOT_API_KEY` or enter its key in Agent Settings > Kimi. Kimi memberships
+and Kimi Code authentication are separate from this API integration. K3 models
+accept Low, High, or Max reasoning effort and cannot disable thinking.
 
-## Incomplete Turns
+## Optional Browser Search
 
-Prompts submitted during a running turn wait in a FIFO queue, separate from
-sent conversation history. The queue panel previews pending prompts and offers
-pause/resume, restore-to-editor, and remove controls. Restoring a prompt never
-overwrites a nonempty draft; `Ctrl+Alt+Up` restores the latest queued prompt.
-Restoring input for editing pauses any remaining queued work.
+HTTP search is the default and needs no browser dependencies. Browser search
+is optional on Linux, macOS, and Windows, subject to Playwright's supported OS
+versions and architectures.
 
-In the prompt editor, `Ctrl+Up` and `Ctrl+Down` browse sent prompts from the
-current conversation. Moving past the newest entry restores the current draft.
-Queued prompts and provider-only context are not included in this history.
+Open Tools > Assistant > Browser Search Setup, or run
+`assistant:browser-search-setup`, for dependency checks, installation
+instructions, download progress, repair, runtime removal, and profile reset.
+Select Browser in Web Search Provider, then DuckDuckGo (the default), Google,
+Bing, Brave, or a custom engine. Custom engines need an HTTPS URL containing
+one `{query}` placeholder and JSON CSS selectors named `rows`, `title`, `link`,
+and optionally `snippet`.
 
-Stopping a turn or receiving a provider error preserves queued prompts and
-pauses automatic sending. Resume the queue explicitly when ready. Restored
-editor state also keeps pending prompts paused. Queued prompts wait for pending
-questions, permissions, and backend operations before starting another turn.
+Browser mode applies to `web_search`, `web_fetch`, and `web_find`. It returns
+rendered page text rather than raw HTML and supports public HTTPS GET requests.
+Custom headers, request bodies, and other methods require HTTP mode. Missing
+dependencies or inaccessible sites produce errors, never silent transport or
+engine changes.
 
-Implementation mode instructs models to continue through editing and
-verification, rather than ending with a progress update that needs a
-`continue` reply. A model can still choose to end early; this guidance does not
-force extra provider requests after every answer. Tool results contain output
-data rather than instructions to end the workflow and answer the user.
+Visible mode with bundled Chromium is the default. Browser Channel can instead
+use separately installed stable Google Chrome or Microsoft Edge. Install those
+yourself, then use Check Again after choosing the channel. Browser Search Delay
+defaults to three seconds between search starts and is configurable from 0 to
+60 seconds. This limits bursts; it does not prevent CAPTCHAs.
 
-For backends that support automatic titles, an untitled conversation requests a
-title when idle, including after interruption, provider failure, or reopening.
-Failed title requests retry with backoff, and manual titles are never replaced.
-Title requests use bounded input and Unicode-safe normalization; they preserve
-the user's language and task identifiers without executing the request.
+For manual setup, install Node.js 22 or newer, then run in `browser-helper/`:
 
-## Context Checkpoints
+```sh
+npm ci --ignore-scripts
+npx playwright install chromium
+```
 
-Local compaction summarizes the previous checkpoint and new context, including
-tool results even when hidden in the transcript. It retains up to three recent
-user requests verbatim within a 12 KB budget, always keeping the latest request
-intact. Original history remains visible and saved. Pending tool calls must be
-resolved first; failed or stale summaries do not replace the active context.
+The setup view lists required Linux system libraries; privileged packages are
+never installed automatically. No search API key or personal Chrome installation
+is required. Managed downloads require published runtime/browser bundles;
+until those are available, use manual setup.
 
-After compaction, tool-capable agents can use `conversation_history` to search
-or page through original messages in the current conversation. It defaults to
-pre-checkpoint history, returns bounded JSON pages with continuation cursors,
-and can retrieve long messages in chunks. Provider-only context, raw logs,
-secret-marked messages, and the history tool's own results are excluded. The
-tool never reads other conversations or executes saved session files. Historical
-messages remain data, not fresh instructions or permission grants.
+### Verification And Privacy
 
-Automatic compaction defaults to 85% of the available context window. Known
-windows always use `auto_compact_threshold`; the minimum/maximum input-token
-settings do not override it. When usage is reported but the window is unknown,
-`auto_compact_max_input_tokens` is the fallback trigger (default 200,000),
-subject to `auto_compact_min_input_tokens`. Setting the fallback trigger to 0
-disables only unknown-window automatic compaction. Without reported usage,
-compaction remains manual. For a
-1,000,000-token window, the default trigger is approximately 850,000 tokens used,
-subject to the minimum new-message setting. Usage is refreshed on
-the next provider turn after a checkpoint rather than showing stale counts.
+Browser access requires explicit permission, including third-party page
+resources. A CAPTCHA or consent page pauses the tool and offers Open Browser,
+Resume, and Cancel. Complete verification, leave the browser open (minimizing
+is fine), then choose Resume and Submit in the conversation. Closing the
+browser while a search is pending cancels that search.
 
-Provider failures, output limits, and incomplete Responses/Anthropic streams
-are reported as errors rather than successful completion. Do not blindly retry
-an interrupted tool call: inspect the current files and tool results first.
-ACP sessions are restored with `session/load` when the agent advertises support;
-replayed history is not appended as a new answer.
+Human verification requires a graphical desktop. Visible mode is recommended
+for challenged sites: switching a headless browser to visible can restart
+verification. After verification, headless mode minimizes the visible window;
+explicit Visible mode leaves it visible. No mode guarantees access or bypasses
+site restrictions.
+
+Profiles are separate from personal browsing and isolated by project and
+browser channel. Enable Persist Dedicated Browser Profiles to retain cookies
+across browser/editor restarts; sites can still request verification again.
+Otherwise profiles are temporary. Visible sessions stay open until closed or
+the editor exits; headless sessions close after two idle minutes.
+
+Cookies and profile data are not sent to the model or saved in conversations.
+Private-network navigation, downloads, popups, and WebSockets are blocked.
+These protections are not an OS network sandbox or a guarantee against DNS
+rebinding.
+
+## Prompt Queue And Titles
+
+Prompts submitted during a running turn wait in a FIFO queue. The queue panel
+offers pause/resume, restore-to-editor, and remove controls. Restoring a prompt
+never overwrites a nonempty draft and pauses remaining queued work.
+
+HTTP and Anthropic deliver queued prompts after the current tool batch.
+Codex uses native turn steering when available; rejected input stays queued.
+ACP and CLI deliver queued prompts after the current turn. Running tools and
+pending approvals are not interrupted.
+
+Stopping a turn or receiving an error preserves queued prompts and pauses
+automatic sending. Restored editor sessions also keep pending prompts paused.
+Resume the queue explicitly when ready.
+
+Supported providers generate titles for untitled conversations when idle,
+including after interruption, failure, or reopening. Failed title requests retry
+automatically; manual titles are never replaced.
+
+## Context Compaction
+
+Compaction summarizes older context while retaining recent requests. Original
+history remains visible and saved; tool-capable agents can use
+`conversation_history` to retrieve earlier messages after compaction. This does
+not grant access to other conversations, private provider context, or raw logs.
+Failed local compaction leaves the active context unchanged.
+
+Automatic local compaction defaults to 85% of a known context window, controlled
+by `auto_compact_threshold`. For a 1,000,000-token window, that is approximately
+850,000 tokens used, subject to the minimum new-message setting.
+
+When usage is reported but the window is unknown,
+`auto_compact_max_input_tokens` is the fallback trigger (default 200,000), subject
+to `auto_compact_min_input_tokens`. These token settings do not override a known
+window's threshold. Set the maximum to 0 to disable the unknown-window trigger.
+Without reported usage, compaction remains manual.
+
+## Provider Sessions And Settings
+
+Agent Session Settings exposes the provider's model, reasoning, mode, and other
+supported settings. New Codex conversations use Codex's configured reasoning
+default unless an explicit Codex override is set in the plugin.
+
+Provider Sessions lists remote history and restores conversations. Deletion
+requires confirmation and provider support; the open provider session cannot be
+deleted. Codex also supports archive/unarchive. Permanent Codex deletion includes
+descendant threads. Provider deletion does not remove local conversation files,
+and deleting a local conversation does not delete provider history.
+
+Provider Queue manages Codex's experimental server queue: add, edit, reorder,
+delete, and start. Codex may start queued work automatically when idle. Local
+queuing remains available if server queuing is unsupported. Account Limits shows
+Codex's reported usage windows.
+
+ACP Agent Commands lists advertised slash commands; Tab completes a prefix
+without sending it. This picker is not currently available for Codex.
+
+Provider questions, forms, and permissions appear inline. Forms are for
+non-sensitive information only; use external authentication pages for
+credentials. External URLs require consent before opening the system browser.
+ACP file writes and terminal creation require approval; cancellation stops
+managed terminal processes. Unsupported optional features report clear errors.
+
+Provider errors preserve conversation history. Inspect file changes and tool
+results before retrying an interrupted operation.
 
 ## Commands And Keymaps
 
-Main commands:
+Commands are available through Pragtical's command palette. Many also appear in
+Tools > Assistant when the editor supports that menu. Provider-specific commands
+depend on the active backend and its capabilities.
+
+### Main Commands
 
 - `assistant:configure`
+- `assistant:browser-search-setup`
 - `assistant:new-conversation`
+- `assistant:select-agent-new-conversation`
 - `assistant:list-conversations`
 - `assistant:list-models`
 - `assistant:resume-conversation`
@@ -180,74 +240,68 @@ Main commands:
 - `assistant:list-memories`
 - `assistant:delete-memory`
 
-Conversation commands:
+### Conversation Commands
 
 - `assistant-conversation:send`
 - `assistant-conversation:cancel`
+- `assistant-conversation:save`
+- `assistant-conversation:rename`
 - `assistant-conversation:select-model`
+- `assistant-conversation:configure-agent`
 - `assistant-conversation:insert-file`
 - `assistant-conversation:insert-project-file`
+- `assistant-conversation:clear-prompt`
 - `assistant-conversation:cycle-mode`
 - `assistant-conversation:compact`
+- `assistant-conversation:previous-prompt`
+- `assistant-conversation:next-prompt`
+- `assistant-conversation:edit-queued-prompt`
+- `assistant-conversation:toggle-prompt-queue`
+- `assistant-conversation:remove-queued-prompt`
 - `assistant-conversation:view-raw-responses`
 - `assistant-conversation:view-raw-markdown`
 - `assistant-conversation:view-rendered-markdown`
 - `assistant-conversation:respond-to-request`
-- `assistant-conversation:rename`
 
-Default keymaps:
+### Provider Commands
 
-- `ctrl+alt+a`: start a new conversation
-- `ctrl+enter` / `ctrl+return`: send prompt
+- `assistant-conversation:session-settings`: provider session configuration
+- `assistant-conversation:agent-commands`: advertised ACP slash commands
+- `assistant-conversation:complete-agent-command`: complete a slash prefix
+- `assistant-conversation:provider-sessions`: remote history and deletion
+- `assistant-conversation:provider-queue`: experimental Codex server queue
+- `assistant-conversation:account-limits`: Codex usage windows
+
+### List Commands
+
+These commands apply while the corresponding list is active:
+
+- `assistant-conversations:open`, `assistant-conversations:refresh`
+- `assistant-conversations:delete`, `assistant-conversations:delete-all`
+- `assistant-memories:open`, `assistant-memories:refresh`
+- `assistant-memories:add`, `assistant-memories:delete`,
+  `assistant-memories:delete-all`
+
+### Default Keymaps
+
+- `ctrl+alt+a`: new conversation
+- `ctrl+shift+alt+a`: choose an agent for a new conversation
+- `ctrl+enter` / `ctrl+return`: send prompt or submit the focused request
 - `ctrl+m`: select model
-- `ctrl+alt+u`: insert a file or directory path into the prompt
-- `ctrl+shift+u`: insert a project file path into the prompt
-- `shift+tab`: cycle collaboration mode
-- `escape`: cancel the active conversation request
-- `ctrl+alt+enter` / `ctrl+alt+return`: respond to a pending request
+- `ctrl+alt+u`: insert a file or directory path
+- `ctrl+shift+u`: insert a project file path
+- `ctrl+up` / `ctrl+down`: browse sent prompts, returning to the draft at the end
+- `ctrl+alt+up`: restore the latest queued prompt for editing
 - `ctrl+backspace`: clear prompt
+- `tab`: complete an advertised agent command or advance through request inputs
+- `shift+tab`: previous request input, or cycle collaboration mode
+- `escape`: dismiss a focused request, or cancel the active turn
+- `ctrl+alt+enter` / `ctrl+alt+return`: respond to a pending request
 
-The prompt view also exposes file buttons above the prompt editor:
+The prompt toolbar also provides file and project-file pickers. Inserted paths
+are project-relative when possible; directories include a trailing separator.
 
-- `D`: choose any file or directory through `core:open-file`
-- `L`: choose a project file through `core:find-file`
+## Development
 
-Inserted project paths are shortened to project-relative paths when possible.
-Directory insertions include a trailing path separator so agents can distinguish
-them from files.
-
-## Main Files
-
-- `init.lua`: plugin config, commands, keymaps, agent/backend registration
-- `agent.lua`: shared provider behavior, payloads, tool schemas, compaction
-- `conversation.lua`: messages, context, sessions, memories, markdown export
-- `promptview.lua`: Widget-based assistant UI
-- `tools.lua`: tool facade and registration
-- `tool/`: individual tool implementations
-- `tool_router.lua`: mode-specific tool selection and permission routing
-- `backend/`: HTTP, CLI, app-server, and ACP backends
-- `agent/`: provider adapters
-- `tests/`: Pragtical test suite
-- `live_tests/`: manual/live provider conversation checks
-
-## Tests
-
-Run the full plugin test suite from this directory with:
-
-```sh
-SDL_VIDEO_DRIVER=dummy pragtical test tests
-```
-
-Focused suites used often during tool/backend work:
-
-```sh
-SDL_VIDEO_DRIVER=dummy pragtical test tests/tools.lua
-SDL_VIDEO_DRIVER=dummy pragtical test tests/agent.lua
-SDL_VIDEO_DRIVER=dummy pragtical test tests/backend_http.lua
-SDL_VIDEO_DRIVER=dummy pragtical test tests/backend_reliability.lua
-SDL_VIDEO_DRIVER=dummy pragtical test tests/backend_acp.lua
-SDL_VIDEO_DRIVER=dummy pragtical test tests/promptview.lua
-```
-
-Live conversation tests are intentionally provider-dependent. Also they should
-be ran without setting the SDL_VIDEO_DRIVER=dummy environment variable.
+See [AGENTS.md](AGENTS.md) for the source layout, backend implementation
+constraints, and testing instructions.

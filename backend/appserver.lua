@@ -17,7 +17,6 @@ local AppServerBackend = Backend:extend()
 
 local READ_SIZE = 1024 * 8
 local WRITE_SIZE = 64 * 1024
-local SEND_REQUEST_TIMEOUT = 600
 local UI_UPDATE_INTERVAL = 0.08
 local RAW_RESPONSE_FLUSH_INTERVAL = 0.5
 local RAW_RESPONSE_FLUSH_COUNT = 25
@@ -124,10 +123,24 @@ function AppServerBackend:new()
   self.active_turn_id = nil
   self.interrupting = false
   self.sending = false
+  self.client_requests = {}
 end
 
 ---Request cancellation for the active turn or terminate the backend request.
 function AppServerBackend:cancel()
+  for _, request in pairs(self.client_requests or {}) do
+    if not request.locally_resolved then
+      if not request.async_input then
+        local result = request.elicitation and { action = "cancel", content = json.null, _meta = json.null }
+          or request.questions and self.event_agent:format_user_input_response(request, false, {})
+          or request.kind == "permissions" and { permissions = {}, scope = "turn" }
+          or self.event_agent:format_approval_response(request, "cancel")
+        self:respond(request.provider_id, result)
+      end
+      request.locally_resolved = true
+    end
+  end
+  self.client_requests = {}
   if self.proc and self.proc:running() and self.active_thread_id and self.active_turn_id then
     self.interrupting = true
     self:request("turn/interrupt", {
@@ -144,6 +157,10 @@ end
 
 ---Stop the app-server process and clear cached request state.
 function AppServerBackend:close()
+  self.reader_generation = (self.reader_generation or 0) + 1
+  self.client_requests = {}
+  self.reader_proc = nil
+  if self.turn_state then self.turn_state.error = "Codex connection closed" end
   if self.proc and self.proc:running() then
     self.proc:terminate()
   end
@@ -207,19 +224,6 @@ local function request_id_from_message(message)
     or present(request and request.requestId)
 end
 
----Handle track request.
-local function track_request(state, id)
-  local key = request_key(id)
-  if key then state.pending[key] = true end
-  return key
-end
-
----Handle track response.
-local function track_response(state, id)
-  local key = request_key(id)
-  if key then return state.responses[key], key end
-  return nil
-end
 
 ---Handle capture response.
 local function capture_response(state, msg)
@@ -227,6 +231,15 @@ local function capture_response(state, msg)
   if msg.method ~= nil then return false, nil end
   local key = request_key(msg.id)
   if not key then return false, nil end
+  local steering = state.steering_requests and state.steering_requests[key]
+  if steering then
+    state.steering_requests[key] = nil
+    if not msg.error then
+      state.before_steering_delivery()
+    end
+    steering(not msg.error, msg.error and msg.error.message)
+    return true, key
+  end
   if state.pending[key] then
     state.responses[key] = msg
     if msg.error then
@@ -239,7 +252,10 @@ end
 
 ---Return whether pending interaction is available.
 local function has_pending_interaction(state)
-  return next(state.pending_requests or {}) ~= nil
+  for _, request in pairs(state.pending_requests or {}) do
+    if not request.locally_resolved then return true end
+  end
+  return false
 end
 
 ---Handle sandbox policy.
@@ -295,6 +311,7 @@ end
 ---@param agent assistant.agent.Codex?
 ---@param conversation assistant.Conversation?
 ---@return integer id
+---@return string? errmsg
 function AppServerBackend:request(method, params, agent, conversation)
   local id = self.next_id
   self.next_id = self.next_id + 1
@@ -309,7 +326,31 @@ function AppServerBackend:request(method, params, agent, conversation)
   if not ok then
     core.error("Assistant app-server request write failed: %s", errmsg)
   end
-  return id
+  return id, ok and nil or errmsg
+end
+
+---Submit queued user input to the active turn without cancelling its tools.
+---@return boolean started
+function AppServerBackend:steer(agent, conversation, texts, callback)
+  local state = self.background_state or self.turn_state
+  if not state or state.done or state.error or self.interrupting or self:is_cancelled()
+    or not (self.proc and self.proc:running())
+    or not self.active_turn_id or self.active_thread_id ~= conversation.codex_thread_id
+    or has_pending_interaction(state) or next(state.steering_requests)
+  then return false end
+  local input = {}
+  for _, text in ipairs(texts) do input[#input + 1] = { type = "text", text = text } end
+  input[#input + 1] = { type = "text", text = Backend.QUEUED_CONTINUATION }
+  local key = tostring(self.next_id)
+  state.steering_requests[key] = callback
+  local _, err = self:request("turn/steer", {
+    threadId = self.active_thread_id, expectedTurnId = self.active_turn_id, input = input
+  }, agent, conversation)
+  if err and state.steering_requests[key] then
+    state.steering_requests[key] = nil
+    callback(false, err)
+  end
+  return true
 end
 
 ---Send a JSON-RPC notification to the app-server.
@@ -399,22 +440,6 @@ function AppServerBackend:start_server(agent, conversation)
   return true
 end
 
----Handle diagnostic message.
-local function diagnostic_message(prefix, response_buffer, stderr, proc)
-  local parts = { prefix }
-  local err = table.concat(stderr):gsub("^%s+", ""):gsub("%s+$", "")
-  if response_buffer and response_buffer ~= "" then
-    table.insert(parts, "stdout=" .. response_buffer)
-  end
-  if err ~= "" then
-    table.insert(parts, "stderr=" .. err)
-  end
-  if proc and proc.returncode then
-    local code = proc:returncode()
-    if code ~= nil then table.insert(parts, "exit=" .. tostring(code)) end
-  end
-  return table.concat(parts, "; ")
-end
 
 ---Return true when the app-server process is running and initialized.
 ---@return boolean
@@ -423,26 +448,13 @@ function AppServerBackend:ready()
 end
 
 ---Handle defer until idle.
-local function defer_until_idle(self, callback, timeout)
-  timeout = timeout or 30
-  core.add_background_thread(function()
-    local started = system.get_time()
-    while (self.active or self.sending) and system.get_time() - started < timeout do
-      coroutine.yield(0.05)
-    end
-    if self.active or self.sending then
-      callback(false, "codex app-server is busy")
-      return
-    end
-    callback(true)
-  end)
-end
 
 ---Handle initialize params.
 local function initialize_params()
   return {
     capabilities = {
-      experimentalApi = true
+      experimentalApi = true,
+      requiredHumanApproval = true
     },
     clientInfo = {
       name = "pragtical-assistant",
@@ -452,108 +464,7 @@ local function initialize_params()
   }
 end
 
----Handle wait for response.
-local function wait_for_response(self, agent, method, params, callback, parse_result)
-  if self.active or self.sending then
-    defer_until_idle(self, function(ok, err)
-      if ok then
-        wait_for_response(self, agent, method, params, callback, parse_result)
-      else
-        callback(false, err)
-      end
-    end)
-    return
-  end
 
-  self:begin_request()
-  agent:set_loading(true)
-
-  local project = core.root_project() and core.root_project().path or "."
-  local log_conversation = { project_dir = project }
-  local ok, errmsg = self:start_server(agent, { project_dir = project })
-  if not ok then
-    self:finish_request()
-    agent:set_loading(false)
-    callback(false, errmsg or "could not start codex app-server")
-    return
-  end
-
-  core.add_background_thread(function()
-    local buffer = ""
-    local state = {
-      pending = {},
-      responses = {},
-      error = nil
-    }
-    local init_id
-    if not self.initialized then
-      init_id = self:request("initialize", initialize_params(), agent, log_conversation)
-      track_request(state, init_id)
-    end
-    local request_id
-
-    while self.proc and self.proc:running() and not self:is_cancelled() do
-      local out = self.proc:read_stdout(READ_SIZE)
-      if out and out ~= "" then
-        buffer = parse_jsonl(buffer .. out, function(msg)
-          protocol_log("Assistant app-server <- %s", jsonutil.encode(msg))
-          append_protocol_log(agent, log_conversation, "event", msg)
-          if capture_response(state, msg) then
-            return
-          elseif msg.method == "error" then
-            local err = msg.params and msg.params.error or msg.error
-            state.error = type(err) == "table" and err.message or err or "codex app-server error"
-          end
-        end)
-      end
-
-      if init_id and track_response(state, init_id) and not state.sent_initialized then
-        self.initialized = true
-        state.sent_initialized = true
-        self:notify("initialized", {}, agent, log_conversation)
-      end
-
-      if (self.initialized or not init_id) and not request_id then
-        request_id = self:request(method, params or {}, agent, log_conversation)
-        track_request(state, request_id)
-      end
-
-      if state.error or (request_id and track_response(state, request_id)) then
-        break
-      end
-      coroutine.yield(0.02)
-    end
-
-    self:finish_request()
-    agent:set_loading(false)
-
-    if self:is_cancelled() then
-      callback(false, "request cancelled")
-    elseif state.error then
-      callback(false, state.error)
-    else
-      callback(true, nil, parse_result(request_id and track_response(state, request_id)))
-    end
-  end)
-end
-
----Handle model names from response.
-local function model_names_from_response(response)
-  local models = {}
-  local data = response and response.result and response.result.data
-  if type(data) == "table" then
-    for _, item in ipairs(data) do
-      if type(item) == "table" then
-        local model = item.model or item.id or item.displayName
-        if model and model ~= "" then table.insert(models, model) end
-      elseif type(item) == "string" and item ~= "" then
-        table.insert(models, item)
-      end
-    end
-  end
-  table.sort(models)
-  return models
-end
 
 ---Handle collaboration modes from response.
 local function collaboration_modes_from_response(response)
@@ -584,105 +495,13 @@ local function collaboration_modes_from_response(response)
   return modes
 end
 
----Warm up and initialize the app-server without sending a user turn.
----@param agent assistant.agent.Codex
----@param conversation assistant.Conversation
----@param callback fun(ok: boolean, errmsg?: string)?
-function AppServerBackend:prepare(agent, conversation, callback)
-  if self:ready() then
-    if callback then callback(true) end
-    return
-  end
-  if self.active or self.sending then
-    if callback then callback(false, "codex app-server is busy") end
-    return
-  end
-
-  self:begin_request()
-  agent:set_loading(true)
-  conversation:set_status("starting")
-
-  local ok, errmsg = self:start_server(agent, conversation)
-  if not ok then
-    self:finish_request()
-    agent:set_loading(false)
-    conversation:set_status("error")
-    if callback then callback(false, errmsg or "could not start codex app-server") end
-    return
-  end
-
-  core.add_background_thread(function()
-    local buffer = ""
-    local stderr = {}
-    local state = {
-      pending = {},
-      responses = {},
-      error = nil
-    }
-
-    local init_id = self:request("initialize", initialize_params(), agent, conversation)
-    track_request(state, init_id)
-
-    local started = system.get_time()
-    while self.proc and self.proc:running() and not self:is_cancelled() do
-      local out = self.proc:read_stdout(READ_SIZE)
-      if out and out ~= "" then
-        buffer = parse_jsonl(buffer .. out, function(msg)
-          protocol_log("Assistant app-server <- %s", jsonutil.encode(msg)); append_protocol_log(agent, conversation, "event", msg)
-          if capture_response(state, msg) then
-            return
-          elseif msg.method == "error" then
-            local err = msg.params and msg.params.error or msg.error
-            state.error = type(err) == "table" and err.message or err or "codex app-server error"
-          end
-        end)
-      end
-      local err = self.proc:read_stderr(READ_SIZE)
-      if err and err ~= "" then table.insert(stderr, err) end
-      if err and err ~= "" then debug_log("Assistant app-server stderr: %s", err) end
-
-      if track_response(state, init_id) and not state.sent_initialized then
-        self.initialized = true
-        state.sent_initialized = true
-        self:notify("initialized", {}, agent, conversation)
-        break
-      end
-
-      if state.error then break end
-      if system.get_time() - started > 5 then break end
-      coroutine.yield(0.02)
-    end
-
-    self:finish_request()
-    agent:set_loading(false)
-
-    if self:is_cancelled() then
-      conversation:set_status("cancelled")
-      if callback then callback(false, "request cancelled") end
-    elseif state.error then
-      conversation:set_status("error")
-      if callback then callback(false, state.error) end
-    elseif self:ready() then
-      conversation:set_status("idle")
-      if callback then callback(true) end
-    else
-      if callback then
-        callback(false, diagnostic_message(
-          "codex app-server did not initialize",
-          buffer,
-          stderr,
-          self.proc
-        ))
-      end
-    end
-  end)
-end
 
 ---Handle last user message.
 local function last_user_message(conversation)
   for i = #conversation.messages, 1, -1 do
     local message = conversation.messages[i]
-    if message.role == "user" then return message.message or "" end
+    if message.role == "user" and not (message.meta and message.meta.provider_only) then
+      return message.message or "" end
   end
   return ""
 end
@@ -755,13 +574,20 @@ local function command_status(item)
 end
 
 ---Handle command activity.
-local function command_activity(item)
+local function command_activity(item, state)
   if type(item) ~= "table" or (item.type ~= "commandExecution" and item.type ~= "command") then return nil end
   local command = command_text(item)
   local parts = { "Running command" }
+  local key = item.id and tostring(item.id)
+  local reason = Tool.command_reason(item) or (key and state.command_reasons[key])
+  if reason then
+    if key then state.command_reasons[key] = reason end
+    table.insert(parts, "")
+    table.insert(parts, "Reason: " .. reason)
+  end
   if command then
     table.insert(parts, "")
-    table.insert(parts, "`" .. command .. "`")
+    table.insert(parts, Tool.fenced(command, "sh"))
   end
   if item.cwd and item.cwd ~= "" then
     table.insert(parts, "")
@@ -782,19 +608,24 @@ local function command_activity(item)
 end
 
 ---Add or update activity.
+local activity_indexes = setmetatable({}, { __mode = "k" })
 local function upsert_activity(conversation, text, key)
   text = tostring(text or "")
   if text == "" then return end
   if key then
-    for _, message in ipairs(conversation.messages or {}) do
-      if message.role == "activity"
-        and message.meta
-        and message.meta.appserver_activity_key == key
-      then
-        message.message = text
-        conversation:touch()
-        return
-      end
+    local messages, index = conversation.messages, activity_indexes[conversation]
+    if not index or index.messages ~= messages or #messages < index.count or messages[index.count] ~= index.tail then
+      index = { messages = messages, count = 0, entries = {} }; activity_indexes[conversation] = index
+    end
+    for i = index.count + 1, #messages do
+      local entry = messages[i]
+      local id = entry.meta and entry.meta.appserver_activity_key
+      if id then index.entries[id] = { entry = entry, index = i } end
+    end
+    index.count, index.tail = #messages, messages[#messages]
+    local found = index.entries[key]
+    if found and messages[found.index] == found.entry then
+      found.entry.message = text; conversation:touch(); return
     end
   end
   local last = conversation:last()
@@ -934,8 +765,16 @@ end
 
 ---Handle apply message.
 local function apply_message(agent, conversation, msg, state, callback)
+  local params = msg.params or {}
+  if params.threadId and conversation.codex_thread_id and params.threadId ~= conversation.codex_thread_id then
+    if msg.id ~= nil and msg.method then state.backend:respond(msg.id, nil, { code = -32602, message = "Inactive thread" }, agent, conversation) end
+    return
+  end
+  if params.turnId and state.active_turn_id and params.turnId ~= state.active_turn_id and msg.method ~= "serverRequest/resolved" then return end
+  if msg.method == "turn/completed" and params.turn and state.active_turn_id and params.turn.id ~= state.active_turn_id then return end
   state.last_activity_at = system.get_time()
   table.insert(state.messages, msg)
+  if #state.messages > 100 then table.remove(state.messages, 1) end
   queue_raw_response(conversation, state, "appserver-message", msg)
   if capture_response(state, msg) then
     return
@@ -946,6 +785,9 @@ local function apply_message(agent, conversation, msg, state, callback)
     if request then
       if request.id ~= nil then
         state.pending_requests[tostring(request.id)] = request
+        request.generation = state.backend.reader_generation
+        request.owner_state = state
+        state.backend.client_requests[tostring(request.id)] = request
       end
       set_conversation_status(conversation, "waiting for input")
       emit_update(callback, state, state.response, {
@@ -966,6 +808,21 @@ local function apply_message(agent, conversation, msg, state, callback)
   then
     local request = agent:normalize_approval_request(msg)
     if request then
+      request.options = agent:approval_options(request)
+      if params.additionalPermissions then
+        request.body = (request.body or "") .. "\n\nAdditional permissions:\n" .. jsonutil.encode(params.additionalPermissions)
+      end
+      request.generation = state.backend.reader_generation
+      request.owner_state = state
+      state.backend.client_requests[tostring(request.id)] = request
+      if request.kind == "command" then
+        local params = msg.params or {}
+        local key = params.itemId or params.callId
+        local reason = Tool.command_reason(params)
+        if key and reason then
+          state.command_reasons[tostring(key)] = reason
+        end
+      end
       if request.id ~= nil then
         state.pending_requests[tostring(request.id)] = request
       end
@@ -984,6 +841,7 @@ local function apply_message(agent, conversation, msg, state, callback)
     if request_id and pending_request then
       state.pending_requests[request_id] = nil
     end
+    if request_id then state.backend.client_requests[request_id] = nil end
     emit_update(callback, state, state.response, {
       partial = true,
       event = "request_resolved",
@@ -1017,8 +875,10 @@ local function apply_message(agent, conversation, msg, state, callback)
           table.insert(lines, "- " .. tostring(item))
         end
       end
-      state.response = table.concat(lines, "\n")
-      emit_update(callback, state, state.response, { partial = true }, true)
+      conversation.assistant_plan = { explanation = params.explanation, items = plan }
+      state.has_plan = true
+      upsert_activity(conversation, table.concat(lines, "\n"), "plan:" .. tostring(params.turnId or state.active_turn_id or "current"))
+      emit_update(callback, state, state.response, { partial = true, event = "activity_update", force_transcript = true }, true)
     end
   elseif msg.method == "turn/plan/delta" or msg.method == "item/plan/delta" then
     set_conversation_status(conversation, "reasoning")
@@ -1050,12 +910,30 @@ local function apply_message(agent, conversation, msg, state, callback)
   elseif msg.method == "item/started" then
     local item = msg.params and msg.params.item
     set_conversation_status(conversation, status_for_item(item))
-    if type(item) == "table" and (item.type == "commandExecution" or item.type == "command") then
-      upsert_activity(conversation, command_activity(item), "command:" .. tostring(item.id or ""))
+    if type(item) == "table" and item.type == "userMessage" then
+      local text = {}
+      for _, part in ipairs(item.content or {}) do if part.text then text[#text + 1] = part.text end end
+      local entry
+      for i = #conversation.messages, 1, -1 do
+        local message = conversation.messages[i]
+        if message.role == "user" and message.meta and (message.meta.codex_item_id == item.id
+          or item.clientId and message.meta.codex_client_id == item.clientId) then entry = message; break end
+      end
+      if not entry then entry = conversation:add("user", table.concat(text, "\n"), { autosave = false, meta = {} }) end
+      entry.meta.codex_item_id, entry.meta.codex_client_id = item.id, item.clientId
+      emit_update(callback, state, state.response, { event = "activity_update", partial = true, force_transcript = true }, true)
+    elseif type(item) == "table" and (item.type == "commandExecution" or item.type == "command") then
+      state.command_items = state.command_items or {}
+      state.command_items[tostring(item.id)] = item
+      upsert_activity(conversation, command_activity(item, state), "command:" .. tostring(item.id or ""))
       emit_update(callback, state, state.response, {
         partial = true,
         event = "activity_update"
       }, true)
+    elseif item and item.type == "contextCompaction" then
+      state.compaction_usage = state.usage
+      upsert_activity(conversation, "Context compaction in progress", "compaction:" .. tostring(item.id))
+      emit_update(callback, state, state.response, { partial = true, event = "activity_update" }, true)
     end
   elseif msg.method == "item/completed" then
     local item = msg.params and msg.params.item
@@ -1068,7 +946,24 @@ local function apply_message(agent, conversation, msg, state, callback)
       use_response_stream(state, "assistant", item.id)
       state.has_assistant_response = true
       state.response = item.text
-      emit_update(callback, state, state.response, response_stream_meta(state), true)
+      local meta = response_stream_meta(state)
+      meta.item_completed, meta.phase = true, item.phase
+      emit_update(callback, state, state.response, meta, true)
+      if item.delivery == "async" and type(item.questions) == "table" and #item.questions > 0 then
+        local request = { id = "async:" .. tostring(item.id), async_input = true, questions = {},
+          generation = state.backend.reader_generation }
+        for index, question in ipairs(item.questions) do
+          local options = {}
+          for _, option in ipairs(question.options or {}) do options[#options + 1] = { label = option, value = option } end
+          request.questions[#request.questions + 1] = { id = tostring(index), question = question.title, options = options, allow_other = true }
+        end
+        state.backend.client_requests[request.id] = request
+        emit_update(callback, state, state.response, { partial = true, event = "user_input_request", request = request }, true)
+      end
+    elseif type(item) == "table" and item.type == "contextCompaction" then
+      if state.usage == state.compaction_usage then conversation:set_usage(nil) end
+      upsert_activity(conversation, "Context compaction completed", "compaction:" .. tostring(item.id))
+      emit_update(callback, state, state.response, { partial = true, event = "activity_update" }, true)
     elseif type(item) == "table" and (item.type == "fileChange" or item.type == "patch") then
       upsert_activity(conversation, file_change_activity(item, conversation), "file-change:" .. tostring(item.id or ""))
       emit_update(callback, state, state.response, {
@@ -1076,7 +971,7 @@ local function apply_message(agent, conversation, msg, state, callback)
         event = "activity_update"
       }, true)
     elseif type(item) == "table" and (item.type == "commandExecution" or item.type == "command") then
-      upsert_activity(conversation, command_activity(item), "command:" .. tostring(item.id or ""))
+      upsert_activity(conversation, command_activity(item, state), "command:" .. tostring(item.id or ""))
       if conversation.status and tostring(conversation.status):find("^running command:", 1, false) then
         set_conversation_status(conversation, "working")
       end
@@ -1086,7 +981,33 @@ local function apply_message(agent, conversation, msg, state, callback)
       }, true)
     end
   elseif msg.method == "item/tool/call" then
-    set_conversation_status(conversation, "working")
+    if msg.id ~= nil then
+      state.backend:respond(msg.id, {
+        success = false,
+        contentItems = { { type = "inputText", text = "Client-side dynamic tools are not registered by this client." } }
+      }, nil, agent, conversation)
+    else
+      set_conversation_status(conversation, "working")
+    end
+  elseif msg.method == "mcpServer/elicitation/request" then
+    local validator = require "plugins.assistant.backend.acp_elicitation"
+    local mode = params.mode or "form"
+    local fields, err
+    if mode == "form" then fields, err = validator.fields(params.requestedSchema)
+    elseif mode == "url" then if not validator.url(params.url) then err = "Unsafe MCP interaction URL" end
+    else err = "Unsupported MCP elicitation mode" end
+    if err then
+      state.backend:respond(msg.id, { action = "cancel", content = json.null, _meta = json.null }, nil, agent, conversation)
+      upsert_activity(conversation, "MCP input request cancelled: " .. err, "mcp-elicitation:" .. tostring(msg.id))
+    else
+      local request = { id = tostring(msg.id), provider_id = msg.id, generation = state.backend.reader_generation,
+        fields = fields, elicitation = { mode = mode, message = (params.serverName or "MCP server") .. ": " .. (params.message or ""),
+          requestedSchema = params.requestedSchema, url = params.url }, body = params.message }
+      if params.turnId then request.owner_state = state end
+      state.pending_requests[request.id] = request
+      state.backend.client_requests[request.id] = request
+      emit_update(callback, state, state.response, { partial = true, event = "user_input_request", request = request }, true)
+    end
   elseif msg.method == "item/tool/call/completed" then
     local item = msg.params and msg.params.item
     if type(item) == "table" and type(item.text) == "string" and item.text ~= "" then
@@ -1095,6 +1016,52 @@ local function apply_message(agent, conversation, msg, state, callback)
     end
   elseif msg.method == "thread/tokenUsage/updated" then
     state.usage = agent:parse_usage(msg.params)
+    if state.usage then conversation:set_usage(state.usage) end
+    emit_update(callback, state, state.response, { partial = true, event = "activity_update", usage = state.usage }, true)
+  elseif msg.method == "thread/compacted" then
+    upsert_activity(conversation, "Context compaction completed", "compaction:legacy:" .. tostring(params.turnId))
+    if state.compaction then state.done = true end
+    conversation:set_usage(nil)
+    emit_update(callback, state, state.response, { partial = true, event = "activity_update" }, true)
+  elseif msg.method == "thread/name/updated" then
+    if type(params.threadName) == "string" then conversation.title = params.threadName; conversation:save() end
+    emit_update(callback, state, state.response, { event = "title_update", partial = true }, true)
+  elseif msg.method == "thread/settings/updated" then
+    state.backend:sync_thread(agent, conversation, params.threadSettings or params)
+    if agent.appserver_models then state.backend:session_options(agent) end
+    emit_update(callback, state, state.response, { event = "config_update", partial = true }, true)
+  elseif msg.method == "thread/queue/changed" then
+    state.backend.queue_revision = (state.backend.queue_revision or 0) + 1
+  elseif msg.method == "thread/archived" or msg.method == "thread/deleted" or msg.method == "thread/closed" then
+    state.backend.loaded_threads[params.threadId] = nil
+    emit_update(callback, state, state.response, { event = "activity_update", partial = true }, true)
+  elseif msg.method == "model/rerouted" then
+    upsert_activity(conversation, "Model rerouted from " .. tostring(params.fromModel) .. " to " .. tostring(params.toModel)
+      .. ": " .. tostring(params.reason), "model-reroute:" .. tostring(params.turnId))
+    emit_update(callback, state, state.response, { event = "activity_update", partial = true }, true)
+  elseif msg.method == "account/rateLimits/updated" then
+    state.backend.account_rate_limits = params.rateLimitsByLimitId or params.rateLimits
+    emit_update(callback, state, state.response, { event = "activity_update", partial = true }, true)
+  elseif msg.method == "turn/diff/updated" then
+    upsert_activity(conversation, "Turn changes\n\n" .. fenced(params.diff or "", "diff", 16000), "turn-diff:" .. tostring(params.turnId))
+    emit_update(callback, state, state.response, { event = "activity_update", partial = true, force_transcript = true }, true)
+  elseif msg.method == "item/reasoning/summaryTextDelta" then
+    if config.plugins.assistant.reasoning_activity_messages ~= false then
+      state.reasoning_summaries = state.reasoning_summaries or {}
+      local key = tostring(params.itemId) .. ":" .. tostring(params.summaryIndex or 0)
+      local text = (state.reasoning_summaries[key] or "") .. (params.delta or "")
+      state.reasoning_summaries[key] = text
+      upsert_activity(conversation, "Reasoning summary\n\n" .. text, "reasoning:" .. key)
+      emit_update(callback, state, state.response, { event = "activity_update", partial = true }, true)
+    end
+  elseif msg.method == "item/commandExecution/outputDelta" then
+    local key = tostring(params.itemId)
+    state.command_items = state.command_items or {}
+    local item = state.command_items[key] or { id = key, type = "commandExecution" }
+    item.aggregatedOutput = ((item.aggregatedOutput or "") .. (params.delta or "")):sub(-65536)
+    state.command_items[key] = item
+    upsert_activity(conversation, command_activity(item, state), "command:" .. key)
+    emit_update(callback, state, state.response, { event = "activity_update", partial = true }, true)
   elseif msg.method == "thread/status/changed" then
     local status = msg.params and msg.params.status
     local raw_status = status
@@ -1150,572 +1117,39 @@ local function apply_message(agent, conversation, msg, state, callback)
     elseif turn and turn.status == "interrupted" then
       state.interrupted = true
     end
+    for id, request in pairs(state.pending_requests) do
+      if request.owner_state == state then
+        if not request.locally_resolved then
+          local result = request.elicitation and { action = "cancel", content = json.null, _meta = json.null }
+            or request.questions and agent:format_user_input_response(request, false, {})
+            or agent:format_approval_response(request, "cancel")
+          state.backend:respond(request.provider_id, result, nil, agent, conversation)
+        end
+        state.backend.client_requests[id] = nil
+        state.pending_requests[id] = nil
+        emit_update(callback, state, state.response, { event = "request_resolved", request_id = id, partial = true }, true)
+      end
+    end
     state.backend.active_thread_id = nil
     state.backend.active_turn_id = nil
     state.backend.interrupting = false
     state.done = true
     state.active_turn_id = nil
+  elseif msg.id ~= nil and msg.method then
+    state.backend:respond(msg.id, nil, {
+      code = -32601, message = "Unsupported client request: " .. tostring(msg.method)
+    }, agent, conversation)
   end
 end
 
----Send the latest user message as an app-server turn and stream updates.
----@param agent assistant.agent.Codex
----@param conversation assistant.Conversation
----@param callback fun(ok: boolean, errmsg?: string, response?: string, meta?: table)
-function AppServerBackend:send(agent, conversation, callback)
-  if self.active or self.sending then
-    defer_until_idle(self, function(ok, err)
-      if ok then
-        self:send(agent, conversation, callback)
-      else
-        callback(false, err)
-      end
-    end)
-    return
+require("plugins.assistant.backend.appserver_session").install(AppServerBackend, {
+  parse_jsonl = parse_jsonl, apply_message = apply_message, initialize_params = initialize_params,
+  sandbox = sandbox_policy, last_user = last_user_message, modes = collaboration_modes_from_response,
+  flush_ui = flush_ui_update, flush_raw = flush_raw_responses, raw = queue_raw_response,
+  pending = has_pending_interaction,
+  log_message = function(agent, conversation, msg)
+    append_protocol_log(agent, conversation, "event", compact_appserver_message(msg))
   end
-
-  self:begin_request()
-  self.sending = true
-  agent:set_loading(true)
-  conversation:set_status("starting")
-  local log_conversation = conversation
-
-  local ok, errmsg = self:start_server(agent, conversation)
-  if not ok then
-    self.sending = false
-    self:finish_request()
-    agent:set_loading(false)
-    conversation:set_status("error")
-    callback(false, errmsg or "could not start codex app-server")
-    return
-  end
-
-  core.add_background_thread(function()
-    local buffer = ""
-    local stderr = {}
-    local state = {
-      pending = {},
-      responses = {},
-      response = "",
-      usage = nil,
-      error = nil,
-      pending_requests = {},
-      has_assistant_response = false,
-      done = false,
-      messages = {},
-      interrupted = false,
-      started_turn = false,
-      active_turn_id = nil,
-      started_at = system.get_time(),
-      last_activity_at = system.get_time(),
-      backend = self
-    }
-
-    local init_id
-    if not self.initialized then
-      init_id = self:request("initialize", initialize_params(), agent, log_conversation)
-      track_request(state, init_id)
-    end
-
-    local thread_id
-    local turn_id
-    local started_turn = false
-
-    while self.proc and self.proc:running() and not self:is_cancelled() and not state.done and not state.error do
-      local out = self.proc:read_stdout(READ_SIZE)
-      if out and out ~= "" then
-        buffer = parse_jsonl(buffer .. out, function(msg)
-          protocol_log("Assistant app-server <- %s", jsonutil.encode(compact_appserver_message(msg)))
-          append_protocol_log(agent, log_conversation, "event", compact_appserver_message(msg))
-          apply_message(agent, conversation, msg, state, callback)
-        end)
-        flush_raw_responses(conversation, state)
-        flush_ui_update(callback, state)
-      end
-      local err = self.proc:read_stderr(READ_SIZE)
-      if err and err ~= "" then table.insert(stderr, err) end
-      if err and err ~= "" then
-        state.last_activity_at = system.get_time()
-        debug_log("Assistant app-server stderr: %s", err)
-      end
-
-      if init_id and track_response(state, init_id) and not state.sent_initialized then
-        self.initialized = true
-        state.sent_initialized = true
-        self:notify("initialized", {}, agent, log_conversation)
-      end
-
-      if (self.initialized or not init_id) and not thread_id then
-        local method = conversation.codex_thread_id and "thread/resume" or "thread/start"
-        local params
-        if method == "thread/resume" then
-          params = {
-            threadId = conversation.codex_thread_id,
-            excludeTurns = true
-          }
-        else
-          params = {
-            model = agent.model ~= "" and agent.model or nil,
-            cwd = conversation.project_dir or ".",
-            approvalPolicy = agent.approval_policy or "on-request",
-            approvalsReviewer = "user",
-            sandbox = agent:appserver_sandbox(),
-            serviceName = "pragtical_assistant"
-          }
-        end
-        thread_id = self:request(method, params, agent, conversation)
-        track_request(state, thread_id)
-      end
-
-      local thread_response = thread_id and track_response(state, thread_id)
-      if thread_response and not started_turn then
-        local thread = thread_response.result and thread_response.result.thread
-        if thread and thread.id then conversation.codex_thread_id = thread.id end
-        self.active_thread_id = conversation.codex_thread_id
-        local params = {
-          threadId = conversation.codex_thread_id,
-          input = {
-            { type = "text", text = last_user_message(conversation) }
-          },
-          cwd = conversation.project_dir or ".",
-          approvalPolicy = agent.approval_policy or "on-request",
-          approvalsReviewer = "user",
-          sandboxPolicy = sandbox_policy(agent, conversation),
-          model = agent.model ~= "" and agent.model or nil
-        }
-        if conversation.collaboration_mode and conversation.collaboration_mode ~= "" then
-          params.collaborationMode = agent:build_collaboration_mode(conversation.collaboration_mode)
-        elseif agent.configured_appserver_reasoning_effort then
-          params.effort = agent:configured_appserver_reasoning_effort()
-        end
-        turn_id = self:request("turn/start", params, agent, conversation)
-        track_request(state, turn_id)
-        started_turn = true
-      end
-
-      local turn_response = turn_id and track_response(state, turn_id)
-      if turn_response and turn_response.result and turn_response.result.turn then
-        local turn = turn_response.result.turn
-        if turn.id then
-          self.active_turn_id = turn.id
-          state.active_turn_id = turn.id
-          state.started_turn = true
-        end
-      end
-
-      local timeout = system.get_time() - (state.last_activity_at or state.started_at)
-      if not has_pending_interaction(state)
-        and timeout > SEND_REQUEST_TIMEOUT
-        and not state.error
-        and not state.done
-      then
-        if not state.interrupt_requested then
-          state.interrupt_requested = true
-          if self.active_thread_id and state.active_turn_id then
-            self:request("turn/interrupt", {
-              threadId = self.active_thread_id,
-              turnId = state.active_turn_id
-            }, agent, log_conversation)
-          end
-          state.error = string.format("codex app-server turn timed out after %.0fs without activity", timeout)
-        else
-          break
-        end
-      end
-
-      if state.error or (state.done and not state.interrupted) then
-        break
-      end
-      if not self.proc:running() then
-        state.error = state.error or "codex app-server process stopped unexpectedly"
-        break
-      end
-      coroutine.yield(0.02)
-    end
-
-    flush_ui_update(callback, state)
-    flush_raw_responses(conversation, state, true)
-
-    if self:is_cancelled() and self.proc and self.proc:running() then
-      self.proc:terminate()
-    end
-
-    self.sending = false
-    agent:set_loading(false)
-    self:finish_request()
-
-    if self:is_cancelled() then
-      conversation:set_status("cancelled")
-      callback(false, "request cancelled")
-    elseif state.interrupted then
-      conversation:set_status("cancelled")
-      callback(false, "request cancelled")
-    elseif state.error then
-      conversation:set_status("error")
-      callback(false, state.error)
-    elseif state.response == "" and not state.has_assistant_response then
-      conversation:set_status("error")
-      callback(false, diagnostic_message(
-        "codex turn completed without an assistant response; messages=" .. jsonutil.encode(state.messages),
-        buffer,
-        stderr,
-        self.proc
-      ))
-    else
-      conversation:set_status("idle")
-      callback(true, nil, state.response, {
-        done = true,
-        usage = state.usage,
-        thread_id = conversation.codex_thread_id
-      })
-    end
-  end)
-end
-
----Resolve a pending app-server user-input request.
----@param agent assistant.agent.Codex
----@param conversation assistant.Conversation
----@param request table
----@param ok boolean
----@param answers table?
----@param callback fun(ok: boolean, errmsg?: string)?
-function AppServerBackend:resolve_user_input(agent, conversation, request, ok, answers, callback)
-  if not request or request.provider_id == nil then
-    if callback then callback(false, "user input request has no provider id") end
-    return
-  end
-  local result
-  local err
-  if ok == false then
-    result = agent:format_user_input_response(request, false, {})
-  else
-    result = agent:format_user_input_response(request, true, answers or {})
-  end
-  local sent, errmsg = self:respond(request.provider_id, result, err, agent, conversation)
-  if sent and conversation then
-    conversation:set_status("working")
-  end
-  if callback then callback(sent, errmsg) end
-end
-
----Resolve a pending app-server approval request.
----@param agent assistant.agent.Codex
----@param conversation assistant.Conversation
----@param request table
----@param decision string?
----@param callback fun(ok: boolean, errmsg?: string)?
-function AppServerBackend:resolve_approval(agent, conversation, request, decision, callback)
-  if not request or request.provider_id == nil then
-    if callback then callback(false, "approval request has no provider id") end
-    return
-  end
-  local result = agent:format_approval_response(request, decision or "decline")
-  local sent, errmsg = self:respond(request.provider_id, result, nil, agent, conversation)
-  if sent and conversation then
-    conversation:set_status("working")
-  end
-  if callback then callback(sent, errmsg) end
-end
-
----List models reported by the app-server.
----@param agent assistant.agent.Codex
----@param callback fun(ok: boolean, errmsg?: string, models?: string[])
-function AppServerBackend:list_models(agent, callback)
-  if self.active or self.sending then
-    callback(false, "codex app-server is busy")
-    return
-  end
-  self:begin_request()
-  agent:set_loading(true)
-
-  local project = core.root_project() and core.root_project().path or "."
-  local log_conversation = { project_dir = project }
-  local ok, errmsg = self:start_server(agent, { project_dir = project })
-  if not ok then
-    self:finish_request()
-    agent:set_loading(false)
-    callback(false, errmsg or "could not start codex app-server")
-    return
-  end
-
-  core.add_background_thread(function()
-    local buffer = ""
-    local state = {
-      pending = {},
-      responses = {},
-      error = nil
-    }
-    local init_id
-    if not self.initialized then
-      init_id = self:request("initialize", initialize_params(), agent, log_conversation)
-      track_request(state, init_id)
-    end
-    local list_id
-
-    while self.proc and self.proc:running() and not self:is_cancelled() do
-      local out = self.proc:read_stdout(READ_SIZE)
-      if out and out ~= "" then
-        buffer = parse_jsonl(buffer .. out, function(msg)
-          protocol_log("Assistant app-server <- %s", jsonutil.encode(msg)); append_protocol_log(agent, log_conversation, "event", msg)
-          if capture_response(state, msg) then
-            return
-          elseif msg.method == "error" then
-            local err = msg.params and msg.params.error or msg.error
-            state.error = type(err) == "table" and err.message or err or "codex app-server error"
-          end
-        end)
-      end
-
-      if init_id and track_response(state, init_id) and not state.sent_initialized then
-        self.initialized = true
-        state.sent_initialized = true
-        self:notify("initialized", {}, agent, log_conversation)
-      end
-
-      if (self.initialized or not init_id) and not list_id then
-        list_id = self:request("model/list", {
-          limit = 100,
-          includeHidden = false
-        }, agent, log_conversation)
-        track_request(state, list_id)
-      end
-
-      if state.error or (list_id and track_response(state, list_id)) then
-        break
-      end
-      coroutine.yield(0.02)
-    end
-
-    self:finish_request()
-    agent:set_loading(false)
-
-    if self:is_cancelled() then
-      callback(false, "request cancelled")
-    elseif state.error then
-      callback(false, state.error)
-    else
-      local response = list_id and track_response(state, list_id)
-      self.last_model_response = response
-      local models = model_names_from_response(response)
-      if #models == 0 then
-        callback(false, string.format(
-          "Model listing returned no models for Codex: %s",
-          jsonutil.encode(response or {})
-        ))
-        return
-      end
-      callback(true, nil, models)
-    end
-  end)
-end
-
----List collaboration modes reported by the app-server.
----@param agent assistant.agent.Codex
----@param callback fun(ok: boolean, errmsg?: string, modes?: table[])
-function AppServerBackend:list_collaboration_modes(agent, callback)
-  wait_for_response(self, agent, "collaborationMode/list", {}, function(ok, err, modes)
-    if ok and (not modes or #modes == 0) then
-      modes = agent:get_collaboration_modes()
-    end
-    callback(ok, err, modes)
-  end, function(response)
-    return collaboration_modes_from_response(response)
-  end)
-end
-
----Ask the app-server to compact the provider-side conversation thread.
----@param agent assistant.agent.Codex
----@param conversation assistant.Conversation
----@param callback fun(ok: boolean, errmsg?: string)?
-function AppServerBackend:compact(agent, conversation, callback)
-  if not conversation.codex_thread_id or conversation.codex_thread_id == "" then
-    callback(false, "Codex conversation has no app-server thread to compact yet")
-    return
-  end
-  if self.active or self.sending then
-    callback(false, "codex app-server is busy")
-    return
-  end
-
-  self:begin_request()
-  agent:set_loading(true)
-  conversation:set_status("compacting")
-  local log_conversation = conversation
-
-  local ok, errmsg = self:start_server(agent, conversation)
-  if not ok then
-    self:finish_request()
-    agent:set_loading(false)
-    conversation:set_status("error")
-    callback(false, errmsg or "could not start codex app-server")
-    return
-  end
-
-  core.add_background_thread(function()
-    local buffer = ""
-    local stderr = {}
-    local state = {
-      pending = {},
-      responses = {},
-      error = nil
-    }
-    local init_id
-    if not self.initialized then
-      init_id = self:request("initialize", initialize_params(), agent, log_conversation)
-      track_request(state, init_id)
-    end
-    local compact_id
-
-    while self.proc and self.proc:running() and not self:is_cancelled() do
-      local out = self.proc:read_stdout(READ_SIZE)
-      if out and out ~= "" then
-        buffer = parse_jsonl(buffer .. out, function(msg)
-          protocol_log("Assistant app-server <- %s", jsonutil.encode(msg)); append_protocol_log(agent, log_conversation, "event", msg)
-          if capture_response(state, msg) then
-            return
-          elseif msg.method == "error" then
-            local err = msg.params and msg.params.error or msg.error
-            state.error = type(err) == "table" and err.message or err or "codex app-server error"
-          end
-        end)
-      end
-      local err = self.proc:read_stderr(READ_SIZE)
-      if err and err ~= "" then table.insert(stderr, err) end
-      if err and err ~= "" then debug_log("Assistant app-server stderr: %s", err) end
-
-      if init_id and track_response(state, init_id) and not state.sent_initialized then
-        self.initialized = true
-        state.sent_initialized = true
-        self:notify("initialized", {}, agent, log_conversation)
-      end
-
-      if (self.initialized or not init_id) and not compact_id then
-        compact_id = self:request("thread/compact/start", {
-          threadId = conversation.codex_thread_id
-        }, agent, conversation)
-        track_request(state, compact_id)
-      end
-
-      if state.error or (compact_id and track_response(state, compact_id)) then
-        break
-      end
-      coroutine.yield(0.02)
-    end
-
-    self:finish_request()
-    agent:set_loading(false)
-
-    if self:is_cancelled() then
-      conversation:set_status("cancelled")
-      callback(false, "request cancelled")
-    elseif state.error then
-      conversation:set_status("error")
-      callback(false, state.error)
-    elseif compact_id and track_response(state, compact_id) then
-      conversation:set_status("idle")
-      callback(true)
-    else
-      conversation:set_status("error")
-      callback(false, diagnostic_message(
-        "codex compaction did not return a response",
-        buffer,
-        stderr,
-        self.proc
-      ))
-    end
-  end)
-end
-
----Rename the provider-side conversation thread.
----@param agent assistant.agent.Codex
----@param conversation assistant.Conversation
----@param title string
----@param callback fun(ok: boolean, errmsg?: string)?
-function AppServerBackend:rename_conversation(agent, conversation, title, callback)
-  if not conversation.codex_thread_id or conversation.codex_thread_id == "" then
-    callback(true)
-    return
-  end
-  if self.active or self.sending then
-    callback(false, "codex app-server is busy")
-    return
-  end
-
-  self:begin_request()
-  agent:set_loading(true)
-
-  local ok, errmsg = self:start_server(agent, conversation)
-  if not ok then
-    self:finish_request()
-    agent:set_loading(false)
-    callback(false, errmsg or "could not start codex app-server")
-    return
-  end
-
-  core.add_background_thread(function()
-    local buffer = ""
-    local stderr = {}
-    local state = { pending = {}, responses = {}, error = nil }
-    local init_id
-    if not self.initialized then
-      init_id = self:request("initialize", initialize_params(), agent, conversation)
-      track_request(state, init_id)
-    end
-    local rename_id
-
-    while self.proc and self.proc:running() and not self:is_cancelled() do
-      local out = self.proc:read_stdout(READ_SIZE)
-      if out and out ~= "" then
-        buffer = parse_jsonl(buffer .. out, function(msg)
-          protocol_log("Assistant app-server <- %s", jsonutil.encode(msg)); append_protocol_log(agent, conversation, "event", msg)
-          if capture_response(state, msg) then
-            return
-          elseif msg.method == "error" then
-            local err = msg.params and msg.params.error or msg.error
-            state.error = type(err) == "table" and err.message or err or "codex app-server error"
-          end
-        end)
-      end
-      local err = self.proc:read_stderr(READ_SIZE)
-      if err and err ~= "" then table.insert(stderr, err) end
-      if err and err ~= "" then debug_log("Assistant app-server stderr: %s", err) end
-
-      if init_id and track_response(state, init_id) and not state.sent_initialized then
-        self.initialized = true
-        state.sent_initialized = true
-        self:notify("initialized", {}, agent, conversation)
-      end
-
-      if (self.initialized or not init_id) and not rename_id then
-        rename_id = self:request("thread/name/set", {
-          threadId = conversation.codex_thread_id,
-          name = title
-        }, agent, conversation)
-        track_request(state, rename_id)
-      end
-
-      if state.error or (rename_id and track_response(state, rename_id)) then break end
-      coroutine.yield(0.02)
-    end
-
-    self:finish_request()
-    agent:set_loading(false)
-
-    if self:is_cancelled() then
-      callback(false, "request cancelled")
-    elseif state.error then
-      callback(false, state.error)
-    elseif rename_id and track_response(state, rename_id) then
-      callback(true)
-    else
-      callback(false, diagnostic_message(
-        "codex thread rename did not return a response",
-        buffer,
-        stderr,
-        self.proc
-      ))
-    end
-  end)
-end
+})
 
 return AppServerBackend

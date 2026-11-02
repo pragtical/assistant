@@ -36,12 +36,61 @@ local function fake_proc(stdout_chunks, stderr_chunks, code)
   function proc:terminate()
     self.killed = true
   end
+  function proc:kill()
+    self.killed = true
+  end
   return proc
 end
 
 test.describe("assistant cli backend", function()
   test.after_each(function()
     process = real_process
+  end)
+
+  test.it("closes a running CLI process and rejects all later sends", function()
+    local proc = fake_proc()
+    function proc:running() return not self.killed end
+    local starts = 0
+    process = { REDIRECT_PIPE = real_process.REDIRECT_PIPE,
+      REDIRECT_DISCARD = real_process.REDIRECT_DISCARD,
+      start = function() starts = starts + 1; return proc end }
+    local backend = CliBackend()
+    local agent = Agent { name = "cli-test", backend = "cli" }
+    function agent:build_command() return { "cli-test" } end
+    local conversation = Conversation(agent, "/tmp")
+    local callbacks = 0
+    backend:send(agent, conversation, function() callbacks = callbacks + 1 end)
+    backend.on_event = function() end
+    backend:close()
+    backend:close()
+    coroutine.yield(0.1)
+    test.equal(proc.killed, true)
+    test.equal(backend.proc, nil)
+    test.equal(backend.active, false)
+    test.equal(backend.on_event, nil)
+    test.equal(agent:loading(), false)
+    test.equal(callbacks, 0)
+    local failure
+    backend:send(agent, conversation, function(ok, err) if not ok then failure = err end end)
+    test.equal(failure, "CLI backend is closed")
+    test.equal(starts, 1)
+  end)
+
+  test.it("allows a new CLI send after cancellation", function()
+    local proc = fake_proc({ '{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}\n' })
+    process = { REDIRECT_PIPE = real_process.REDIRECT_PIPE,
+      REDIRECT_DISCARD = real_process.REDIRECT_DISCARD, start = function() return proc end }
+    local backend = CliBackend()
+    local agent = Agent { name = "cli-test", backend = "cli" }
+    function agent:build_command() return { "cli-test" } end
+    backend:cancel()
+    local response
+    backend:send(agent, Conversation(agent, "/tmp"), function(ok, _, text, meta)
+      if ok and meta and meta.done then response = text end
+    end)
+    coroutine.yield(0.1)
+    test.equal(response, "ok")
+    test.equal(backend.closed, false)
   end)
 
   test.it("parses generic cli jsonl events", function()

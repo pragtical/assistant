@@ -17,23 +17,36 @@ context.FILE_CHUNK_SIZE = 64 * 1024
 context.OMITTED_TOOL_ARGUMENT_PATTERN = "^%[omitted %d+ bytes from prior tool argument `[^`]+`%]$"
 
 local confirm_write
-local active_conversation
+local execution_contexts = setmetatable({}, { __mode = "k" })
+local main_context = {}
+
+local function execution_key()
+  return coroutine.running() or main_context
+end
 
 ---Return the conversation whose tool call is currently executing.
 ---@return assistant.Conversation|nil conversation
 function context.active_conversation()
-  return active_conversation
+  local current = execution_contexts[execution_key()]
+  return current and current.conversation
+end
+
+function context.active_execution()
+  local current = execution_contexts[execution_key()]
+  return current and current.execution
 end
 
 ---Run a callback while exposing the active conversation to tool helpers.
 ---@param conversation assistant.Conversation|nil Conversation associated with the tool call.
 ---@param callback fun(): ...
+---@param execution table|nil Runtime cancellation hooks
 ---@return ...
-function context.with_active_conversation(conversation, callback)
-  local previous = active_conversation
-  active_conversation = conversation
+function context.with_active_conversation(conversation, callback, execution)
+  local key = execution_key()
+  local previous = execution_contexts[key]
+  execution_contexts[key] = { conversation = conversation, execution = execution }
   local ok, a, b, c, d = pcall(callback)
-  active_conversation = previous
+  execution_contexts[key] = previous
   if not ok then error(a) end
   return a, b, c, d
 end
@@ -639,6 +652,8 @@ end
 ---@param details string|nil
 ---@return boolean
 function context.confirm(action, path, details)
+  local execution = context.active_execution()
+  if execution and execution.confirm then return execution.confirm(action, path, details) end
   if confirm_write then
     return confirm_write(action, path, details)
   end

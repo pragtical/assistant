@@ -1185,7 +1185,7 @@ end
 ---@param conversation assistant.Conversation
 ---@return table payload
 function Agent:build_compact_payload(conversation)
-  return {
+  local payload = {
     model = self.model,
     messages = {
       {
@@ -1201,6 +1201,12 @@ function Agent:build_compact_payload(conversation)
     temperature = 0.1,
     top_p = self.options.top_p_sampling
   }
+  local max_tokens = self:generation_budget(conversation)
+  if max_tokens then payload[self:generation_budget_field()] = max_tokens end
+  if self.model_metadata and self.model_metadata.chat_reasoning_effort then
+    payload.reasoning_effort = self:configured_reasoning_effort()
+  end
+  return payload
 end
 
 ---Shared metadata instructions; title requests must not execute the user's task.
@@ -1668,7 +1674,8 @@ end
 ---@param call table
 ---@return boolean ok
 ---@return string result
-function Agent:execute_tool(call)
+---@param execution table|nil Runtime cancellation hooks; not persisted
+function Agent:execute_tool(call, execution)
   local name = self:resolve_tool_name(call.name)
   local tool = self.tools[name or ""]
   if not tool or not tool.callback then
@@ -1701,7 +1708,7 @@ function Agent:execute_tool(call)
   local ok, result, output = pcall(function()
     return tool_context.with_active_conversation(self._assistant_tool_conversation, function()
       return tool.callback(unpack(args, 1, count))
-    end)
+    end, execution)
   end)
   if not ok then return false, result end
   if result == false then return false, output or "tool failed" end

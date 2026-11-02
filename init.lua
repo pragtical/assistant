@@ -28,6 +28,7 @@ local OpenAI = HAS_NET and require "plugins.assistant.agent.openai" or nil
 local Anthropic = HAS_NET and require "plugins.assistant.agent.anthropic" or nil
 local DeepSeek = HAS_NET and require "plugins.assistant.agent.deepseek" or nil
 local DeepSeekAnthropic = HAS_NET and require "plugins.assistant.agent.deepseek_anthropic" or nil
+local Kimi = HAS_NET and require "plugins.assistant.agent.kimi" or nil
 
 if not HAS_NET then
   core.warn(
@@ -52,7 +53,8 @@ if HAS_NET then
     { "GitHub Copilot", "copilot" },
     { "Anthropic", "anthropic" },
     { "DeepSeek", "deepseek" },
-    { "DeepSeek Anthropic", "deepseek_anthropic" }
+    { "DeepSeek Anthropic", "deepseek_anthropic" },
+    { "Kimi", "kimi" }
   }
 end
 
@@ -89,6 +91,17 @@ config.plugins.assistant = common.merge({
   confirm_writes = true,
   allow_any_read_path = false,
   web_search_url = "https://search.brave.com/search",
+  web_search_provider = "http",
+  web_browser_engine = "duckduckgo",
+  web_browser_mode = "visible",
+  web_browser_channel = "chromium",
+  web_browser_node = "",
+  web_browser_url = "",
+  web_browser_selectors = "",
+  web_browser_persist = false,
+  web_browser_timeout_ms = 20000,
+  web_browser_search_delay = 3,
+  web_browser_human_timeout = 300,
   web_search_query_param = "q",
   web_search_results_path = "",
   web_timeout_ms = 10000,
@@ -125,19 +138,63 @@ config.plugins.assistant = common.merge({
       default = false
     },
     {
+      label = "Web Search Provider", path = "web_search_provider", type = "selection", default = "http",
+      description = "Transport for web_search, web_fetch, and web_find. Browser mode reads rendered HTTPS pages using a shared project profile.",
+      values = { { "HTTP", "http" }, { "Browser (optional)", "browser" } },
+      on_apply = function(value)
+        if value == "browser" then
+          -- Settings also invokes on_apply while restoring saved values at startup.
+          local settings = package.loaded["plugins.settings"]
+          if settings and settings.ui then command.perform("assistant:browser-search-setup") end
+        else
+          local browser = package.loaded["plugins.assistant.web.browser"]
+          if browser then browser.stop() end
+        end
+      end
+    },
+    {
       label = "Web Search URL",
-      description = "Optional search page or JSON endpoint used by the assistant web_search tool. Leave empty to disable web_search.",
+      description = "Optional HTTP search page or JSON endpoint used by the assistant web_search tool in HTTP mode. Leave empty to disable HTTP web_search.",
       path = "web_search_url",
       type = "string",
       default = "https://search.brave.com/search"
     },
     {
       label = "Web Search Query Parameter",
-      description = "Query parameter name used when calling the configured web search endpoint.",
+      description = "Query parameter name used when calling the configured HTTP web search endpoint.",
       path = "web_search_query_param",
       type = "string",
       default = "q"
     },
+    {
+      label = "Browser Search Setup", type = "button", icon = "S",
+      on_click = "assistant:browser-search-setup"
+    },
+    {
+      label = "Browser Search Engine", path = "web_browser_engine", type = "selection", default = "duckduckgo",
+      values = { { "DuckDuckGo", "duckduckgo" }, { "Google", "google" }, { "Bing", "bing" },
+        { "Brave", "brave" }, { "Custom", "custom" } }
+    },
+    {
+      label = "Browser Mode", path = "web_browser_mode", type = "selection", default = "visible",
+      values = { { "Headless", "headless" }, { "Visible", "visible" } }
+    },
+    {
+      label = "Browser Channel", path = "web_browser_channel", type = "selection", default = "chromium",
+      description = "Use full bundled Chromium, or separately installed stable Google Chrome/Microsoft Edge. Each channel has its own project profile. No automatic browser installation or fallback.",
+      values = { { "Bundled Chromium", "chromium" }, { "Google Chrome (installed)", "chrome" }, { "Microsoft Edge (installed)", "msedge" } }
+    },
+    { label = "Browser Node Executable", path = "web_browser_node", type = "string", default = "" },
+    { label = "Custom Browser Search URL", path = "web_browser_url", type = "string", default = "",
+      description = "HTTPS URL containing exactly one {query} placeholder." },
+    { label = "Custom Browser Selectors", path = "web_browser_selectors", type = "string", default = "",
+      description = 'JSON object with rows, title, link, and optional snippet CSS selectors.' },
+    { label = "Persist Dedicated Browser Profiles", path = "web_browser_persist", type = "toggle", default = false,
+      description = "Keep project-isolated browser cookies across helper/editor restarts. May reduce repeated verification; search engines can still require another CAPTCHA. Disabled profiles are temporary." },
+    { label = "Browser Navigation Timeout", path = "web_browser_timeout_ms", type = "number", default = 20000 },
+    { label = "Browser Search Delay (seconds)", path = "web_browser_search_delay", type = "number", default = 3,
+      description = "Minimum interval between browser searches across conversations, from 0 to 60 seconds. Reduces request bursts; does not guarantee fewer CAPTCHAs." },
+    { label = "Browser Verification Timeout (seconds)", path = "web_browser_human_timeout", type = "number", default = 300 },
     {
       label = "Request Timeout",
       description = "Timeout in milliseconds for assistant provider chat requests.",
@@ -679,6 +736,26 @@ function assistant.resume_conversation(id, project_dir)
   }))
 end
 
+---Open provider-owned ACP history without changing or deleting local histories.
+function assistant.open_acp_session(view, session)
+  local agent = configured_agent(view.agent.name)
+  if not agent then return end
+  local backend = configured_backend(agent.backend)
+  if not backend or not backend.restore_session then return end
+  local conversation = Conversation(agent, view.conversation.project_dir)
+  if session.provider == "codex" then conversation.codex_thread_id = session.sessionId
+  else conversation.acp_session_id = session.sessionId end
+  conversation.title = session.title or "Assistant Session"
+  local restored = open_prompt_view(PromptView({ agent = agent, backend = backend, conversation = conversation }))
+  agent:set_loading(true)
+  backend:restore_session(agent, conversation, function(ok, err)
+    agent:set_loading(false)
+    if not ok then core.error("Assistant: could not load provider session: %s", err or "unknown error") end
+    if not restored.closed then restored:refresh() end
+  end)
+  return restored
+end
+
 ---Open a conversation list item.
 ---@param item table
 ---@param project_dir string?
@@ -789,6 +866,7 @@ function assistant.list_models(agent_name)
   local backend = configured_backend(agent.backend)
   if not backend then return end
   backend:list_models(agent, function(ok, err, models)
+    if backend.close then backend:close() end
     if not ok then
       core.error("Assistant: could not list models: %s", err or "unknown error")
       return
@@ -817,6 +895,7 @@ if HAS_NET then
   assistant.register_agent("anthropic", Anthropic)
   assistant.register_agent("deepseek", DeepSeek)
   assistant.register_agent("deepseek_anthropic", DeepSeekAnthropic)
+  assistant.register_agent("kimi", Kimi)
   assistant.register_backend("http", HttpBackend)
   assistant.register_backend("anthropic", AnthropicBackend)
 end
@@ -825,6 +904,10 @@ assistant.register_backend("appserver", AppServerBackend)
 assistant.register_backend("acp", AcpBackend)
 
 command.add(nil, {
+  ["assistant:browser-search-setup"] = function()
+    local Setup = require "plugins.assistant.ui.websearchsetup"
+    core.root_view:get_active_node():add_view(Setup())
+  end,
   ["assistant:configure"] = function()
     local settings = package.loaded["plugins.settings"]
     if settings and settings.show_config then
@@ -911,6 +994,40 @@ command.add(PromptView.active_predicate, {
   end
 })
 
+command.add(function()
+  local view = PromptView.active_conversation_view()
+  return view and view.backend and view.backend.session_config ~= nil, view
+end, {
+  ["assistant-conversation:session-settings"] = function(view) view:open_session_settings() end,
+  ["assistant-conversation:agent-commands"] = function(view) view:show_agent_commands() end,
+  ["assistant-conversation:provider-sessions"] = function(view)
+    require("plugins.assistant.ui.acpinteraction").sessions(view, function(session)
+      assistant.open_acp_session(view, session)
+    end)
+  end
+})
+
+command.add(function()
+  local view = PromptView.active_conversation_view()
+  return view and view.backend and view.backend.provider_queue ~= nil, view
+end, {
+  ["assistant-conversation:provider-queue"] = function(view) require("plugins.assistant.ui.codexcontrols").queue(view) end,
+  ["assistant-conversation:account-limits"] = function(view) require("plugins.assistant.ui.codexcontrols").limits(view) end
+})
+
+command.add(function()
+  local view = PromptView.active_conversation_view()
+  if not view or not view.backend or not view.backend.available_commands then return false end
+  local prefix = view:slash_command_prefix()
+  if not prefix then return false end
+  for _, cmd in ipairs(view.backend.available_commands) do
+    if cmd.name:sub(1, #prefix) == prefix then return true, view, prefix end
+  end
+  return false
+end, {
+  ["assistant-conversation:complete-agent-command"] = function(view, prefix) view:show_agent_commands(prefix) end
+})
+
 command.add(PromptView.active_predicate, {
   ["assistant-conversation:select-model"] = function(view)
     view:open_model_dialog()
@@ -992,12 +1109,18 @@ if core.menu_view then
         core.menu_view.DIVIDER,
         { id = "model", text = "Select Model...", command = "assistant-conversation:select-model" },
         { id = "configure", text = "Configure Agent...", command = "assistant-conversation:configure-agent" },
+        { id = "session-settings", text = "Agent Session Settings...", command = "assistant-conversation:session-settings" },
+        { id = "agent-commands", text = "Agent Commands...", command = "assistant-conversation:agent-commands" },
+        { id = "provider-sessions", text = "Provider Sessions...", command = "assistant-conversation:provider-sessions" },
+        { id = "provider-queue", text = "Provider Queue...", command = "assistant-conversation:provider-queue" },
+        { id = "account-limits", text = "Account Limits...", command = "assistant-conversation:account-limits" },
         { id = "save", text = "Save Conversation", command = "assistant-conversation:save" },
         { id = "rename", text = "Rename Conversation...", command = "assistant-conversation:rename" },
         { id = "compact", text = "Compact Conversation", command = "assistant-conversation:compact" },
         { id = "cancel", text = "Cancel Response", command = "assistant-conversation:cancel" },
         core.menu_view.DIVIDER,
-        { id = "configure-assistant", text = "Configure Assistant...", command = "assistant:configure" }
+        { id = "configure-assistant", text = "Configure Assistant...", command = "assistant:configure" },
+        { id = "browser-search-setup", text = "Browser Search Setup...", command = "assistant:browser-search-setup" }
       }
     }
   }, "assistant")
@@ -1009,6 +1132,7 @@ keymap.add {
   ["ctrl+enter"] = "assistant-conversation:send",
   ["ctrl+return"] = "assistant-conversation:send",
   ["ctrl+m"] = "assistant-conversation:select-model",
+  ["tab"] = { "assistant-request:toggle-input", "assistant-conversation:complete-agent-command" },
   ["shift+tab"] = { "assistant-request:previous-input", "assistant-conversation:cycle-mode" },
   ["escape"] = { "assistant-request:dismiss", "assistant-conversation:cancel" },
   ["ctrl+alt+enter"] = "assistant-conversation:respond-to-request",
@@ -1020,5 +1144,22 @@ keymap.add {
   ["ctrl+up"] = "assistant-conversation:previous-prompt",
   ["ctrl+down"] = "assistant-conversation:next-prompt"
 }
+
+if not core._assistant_browser_exit_hook then
+  core._assistant_browser_exit_hook = true
+  local previous_exit = core.exit
+  core.exit = function(quit_fn, force)
+    previous_exit(function()
+      local browser = package.loaded["plugins.assistant.web.browser"]
+      if not browser or browser.is_stopped() then quit_fn(); return end
+      browser.shutdown_for_exit()
+      core.add_thread(function()
+        local deadline = system.get_time() + 4
+        while not browser.is_stopped() and system.get_time() < deadline do coroutine.yield(0.01) end
+        quit_fn()
+      end)
+    end, force)
+  end
+end
 
 return assistant
