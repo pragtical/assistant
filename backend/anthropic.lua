@@ -28,6 +28,7 @@ end
 
 ---Handle join url.
 local function join_url(base_url, endpoint)
+  if type(endpoint) == "string" and endpoint:match("^https?://") then return endpoint end
   base_url = (base_url or ""):gsub("/+$", "")
   endpoint = endpoint or ""
   if endpoint:sub(1, 1) ~= "/" then endpoint = "/" .. endpoint end
@@ -250,29 +251,14 @@ local function streamed_content_blocks(content_blocks)
   local blocks = {}
   for _, index in ipairs(indexes) do
     local block = content_blocks[index]
-    if block and block.type == "thinking" then
-      table.insert(blocks, {
-        type = "thinking",
-        thinking = block.thinking or "",
-        signature = block.signature
-      })
-    elseif block and block.type == "redacted_thinking" then
-      table.insert(blocks, { type = "redacted_thinking", data = block.data })
-    elseif block and block.type == "text" then
-      table.insert(blocks, {
-        type = "text",
-        text = block.text or ""
-      })
-    elseif block and block.type == "tool_use" and block.name and block.name ~= "" then
-      local arguments = {}
-      local ok, decoded = pcall(json.decode, block.arguments_text or "{}")
-      if ok and type(decoded) == "table" then arguments = decoded end
-      table.insert(blocks, {
-        type = "tool_use",
-        id = block.id,
-        name = block.name,
-        input = arguments
-      })
+    if block then
+      local copy = Tool.clone_table(block)
+      copy.arguments_text, copy.complete = nil, nil
+      if (block.type == "tool_use" or block.type == "server_tool_use") and block.arguments_text ~= "" then
+        local ok, decoded = pcall(json.decode, block.arguments_text)
+        if ok then copy.input = decoded end
+      end
+      table.insert(blocks, copy)
     end
   end
   return #blocks > 0 and blocks or nil
@@ -954,20 +940,44 @@ end
 ---@param callback fun(ok: boolean, err?: string, models?: string[])
 function AnthropicBackend:list_models(agent, callback)
   if self.active then callback(false, "provider request is still active"); return end
-  self:begin_request()
+  local request_id = self:begin_request()
+  local epoch = self.cancel_epoch
   agent:set_loading(true)
-  -- Anthropic has no public model listing endpoint; return curated list.
-  local known_models = {
-    "claude-opus-4-20250514",
-    "claude-sonnet-4-20250514",
-    "claude-3-5-sonnet-20241022",
-    "claude-3-5-haiku-20241022",
-    "claude-3-opus-20240229",
-    "claude-3-haiku-20240307"
-  }
-  agent:set_loading(false)
-  self:finish_request()
-  callback(true, nil, known_models)
+  local names, seen, cursors, pages = {}, {}, {}, 0
+  local function finish(ok, err)
+    if request_id ~= self.request_id then return end
+    agent:set_loading(false)
+    self:finish_request()
+    table.sort(names)
+    callback(ok, err, ok and names or nil)
+  end
+  local function page(cursor)
+    pages = pages + 1
+    if pages > 100 then finish(false, "Model-list pagination exceeded its limit"); return end
+    http.get(join_url(agent.base_url, agent:get_models_url()),
+      agent.messages_provider ~= "deepseek" and { limit = 100, after_id = cursor } or nil, {
+      headers = agent:get_headers(), timeout = provider_timeout(agent),
+      is_cancelled = function() return self:is_cancelled(epoch) or request_id ~= self.request_id end,
+      on_done = function(ok, err, result, info)
+        if request_id ~= self.request_id then return end
+        if self:is_cancelled(epoch) then finish(false, "request cancelled"); return end
+        if not ok or is_http_error(info) or type(result) ~= "table" or result.error or type(result.data) ~= "table" then
+          finish(false, "Model listing failed: " .. tostring(extract_error(result) or err or (info and info.status) or "invalid response")); return
+        end
+        for _, name in ipairs(agent:parse_models_response(result)) do
+          if not seen[name] then seen[name] = true; names[#names + 1] = name end
+        end
+        if result.has_more == true then
+          local cursor = result.last_id
+          if type(cursor) ~= "string" or cursor == "" or cursors[cursor] or #names > 10000 then
+            finish(false, "Invalid model-list pagination"); return
+          end
+          cursors[cursor] = true; page(cursor)
+        else finish(true) end
+      end
+    })
+  end
+  page()
 end
 
 ---Handle refresh model metadata.
@@ -975,6 +985,28 @@ local function refresh_model_metadata(agent, conversation, callback, is_cancelle
   local conf = config.plugins and config.plugins.assistant or {}
   if conf.fetch_model_metadata == false then
     callback()
+    return
+  end
+  if agent.messages_provider then
+    local model = agent.model
+    local cached = agent.messages_models and agent.messages_models[model]
+    local function apply(result)
+      if is_cancelled() or agent.model ~= model then callback(); return end
+      agent:parse_model_metadata(result)
+      if conversation and conversation.options then conversation.options.context = agent.model_metadata.context_window end
+      callback()
+    end
+    if cached then apply({ data = { cached } }); return end
+    if agent._assistant_metadata_model == model or not agent:get_api_key() then callback(); return end
+    http.get(join_url(agent.base_url, agent:get_model_metadata_url()), nil, {
+      headers = agent:get_headers(), timeout = provider_timeout(agent), is_cancelled = is_cancelled,
+      on_done = function(ok, _, result, info)
+        if ok and not is_http_error(info) and type(result) == "table" and not result.error then
+          if not is_cancelled() and agent.model == model then agent._assistant_metadata_model = model end
+          apply(result)
+        else callback() end
+      end
+    })
     return
   end
   if not (agent
@@ -1029,10 +1061,11 @@ local function request_error(action, agent, info, result, fallback)
     local timeout_ms = configured_timeout_ms(agent)
     local timeout_text = timeout_ms and string.format(" after %.0f seconds", timeout_ms / 1000) or ""
     return string.format(
-      "%s timed out for %s%s. Increase `plugins.assistant.request_timeout_ms` for slower models.",
+      "%s timed out for %s%s: %s. Increase `plugins.assistant.request_timeout_ms` for slower models.",
       action,
       agent.display_name or agent.name or "agent",
-      timeout_text
+      timeout_text,
+      details
     )
   end
   if not details and status == 429 then
@@ -1073,53 +1106,62 @@ function AnthropicBackend:local_compact(agent, conversation, callback)
   conversation:set_status("compacting", { autosave = false })
   local url = join_url(agent.base_url, agent.endpoint)
   local source = conversation:compaction_snapshot()
-  local payload = agent:build_compact_payload(conversation)
-  local body = jsonutil.encode(payload)
-  conversation:append_raw_response("anthropic-compact-request", payload)
-  http.post(url, "application/json", nil, {
-    headers = agent:get_headers(),
-    body = body,
-    timeout = provider_timeout(agent),
-    is_cancelled = function() return self:is_cancelled(cancel_epoch) end,
-    on_done = function(ok, err, result, info)
-      if request_id ~= self.request_id then return end
-      self:finish_request()
-      agent:set_loading(false)
-      if self:is_cancelled(cancel_epoch) then
-        conversation:set_status("cancelled", { autosave = false })
-        callback(false, "request cancelled")
-        return
-      end
-      local response_error = agent:parse_response_error(result)
-      if ok and not is_http_error(info) and not response_error then
-        if not conversation:matches_compaction_snapshot(source) then
-          conversation:set_status("error", { autosave = false })
-          callback(false, "conversation changed during compaction; history was preserved")
+  local function cancelled() return request_id ~= self.request_id or self:is_cancelled(cancel_epoch) end
+  refresh_model_metadata(agent, conversation, function()
+    if request_id ~= self.request_id then return end
+    if cancelled() then
+      self:finish_request(); agent:set_loading(false)
+      conversation:set_status("cancelled", { autosave = false })
+      callback(false, "request cancelled"); return
+    end
+    local payload = agent:build_compact_payload(conversation)
+    local body = jsonutil.encode(payload)
+    conversation:append_raw_response("anthropic-compact-request", payload)
+    http.post(url, "application/json", nil, {
+      headers = agent:get_headers(),
+      body = body,
+      timeout = provider_timeout(agent),
+      is_cancelled = function() return self:is_cancelled(cancel_epoch) end,
+      on_done = function(ok, err, result, info)
+        if request_id ~= self.request_id then return end
+        self:finish_request()
+        agent:set_loading(false)
+        if self:is_cancelled(cancel_epoch) then
+          conversation:set_status("cancelled", { autosave = false })
+          callback(false, "request cancelled")
           return
         end
-        conversation:append_raw_response("anthropic-compact-response", result)
-        local summary = agent:parse_response(result)
-        if type(summary) == "string" and summary:find("%S") then
-          local compaction_trigger = conversation._assistant_compaction_trigger or "manual"
-          conversation._assistant_compaction_trigger = nil
-          conversation:record_local_compaction(summary, {
-            message_count = source.message_count,
-            trigger = compaction_trigger,
-            usage = agent:parse_usage(result)
-          })
-          conversation:set_status("idle", { autosave = false })
-          callback(true, nil, summary, { info = info, usage = agent:parse_usage(result) })
+        local response_error = agent:parse_response_error(result)
+        if ok and not is_http_error(info) and not response_error then
+          if not conversation:matches_compaction_snapshot(source) then
+            conversation:set_status("error", { autosave = false })
+            callback(false, "conversation changed during compaction; history was preserved")
+            return
+          end
+          conversation:append_raw_response("anthropic-compact-response", result)
+          local summary = agent:parse_response(result)
+          if type(summary) == "string" and summary:find("%S") then
+            local compaction_trigger = conversation._assistant_compaction_trigger or "manual"
+            conversation._assistant_compaction_trigger = nil
+            conversation:record_local_compaction(summary, {
+              message_count = source.message_count,
+              trigger = compaction_trigger,
+              usage = agent:parse_usage(result)
+            })
+            conversation:set_status("idle", { autosave = false })
+            callback(true, nil, summary, { info = info, usage = agent:parse_usage(result) })
+          else
+            conversation:set_status("error", { autosave = false })
+            callback(false, "compaction returned an empty summary", nil, { info = info })
+          end
         else
           conversation:set_status("error", { autosave = false })
-          callback(false, "compaction returned an empty summary", nil, { info = info })
+          if result ~= nil then conversation:append_raw_response("anthropic-compact-error", result) end
+          callback(false, request_error("Conversation compaction", agent, info, response_error or result, err), nil, { info = info })
         end
-      else
-        conversation:set_status("error", { autosave = false })
-        if result ~= nil then conversation:append_raw_response("anthropic-compact-error", result) end
-        callback(false, request_error("Conversation compaction", agent, info, response_error or result, err), nil, { info = info })
       end
-    end
-  })
+    })
+  end, cancelled)
 end
 
 ---Handle generate conversation title.
@@ -1134,37 +1176,41 @@ function AnthropicBackend:generate_conversation_title(agent, conversation, promp
     return
   end
   local url = join_url(agent.base_url, agent.endpoint)
-  local payload = agent:build_title_payload(prompt)
-  local body = jsonutil.encode(payload)
-  if conversation and conversation.append_raw_response then
-    conversation:append_raw_response("anthropic-title-request", raw_request_payload(payload))
-  end
-  http.post(url, "application/json", nil, {
-    headers = agent:get_headers(),
-    body = body,
-    timeout = provider_timeout(agent),
-    is_cancelled = function() return cancel_epoch ~= self.cancel_epoch end,
-    on_done = function(ok, err, result, info)
-      if cancel_epoch ~= self.cancel_epoch then callback(false, "request cancelled"); return end
-      local response_error = agent:parse_response_error(result)
-      if ok and not is_http_error(info) and not response_error then
-        if conversation and conversation.append_raw_response then
-          conversation:append_raw_response("anthropic-title-response", result)
-        end
-        local title = agent:parse_title_response(result)
-        if title and title ~= "" then
-          callback(true, nil, title, { info = info })
-        else
-          callback(false, "conversation title response was empty", nil, { info = info })
-        end
-      else
-        if conversation and conversation.append_raw_response and result ~= nil then
-          conversation:append_raw_response("anthropic-title-error", result)
-        end
-        callback(false, request_error("Conversation title generation", agent, info, response_error or result, err), nil, { info = info })
-      end
+  local function cancelled() return cancel_epoch ~= self.cancel_epoch end
+  refresh_model_metadata(agent, conversation, function()
+    if cancelled() then callback(false, "request cancelled"); return end
+    local payload = agent:build_title_payload(prompt)
+    local body = jsonutil.encode(payload)
+    if conversation and conversation.append_raw_response then
+      conversation:append_raw_response("anthropic-title-request", raw_request_payload(payload))
     end
-  })
+    http.post(url, "application/json", nil, {
+      headers = agent:get_headers(),
+      body = body,
+      timeout = provider_timeout(agent),
+      is_cancelled = function() return cancel_epoch ~= self.cancel_epoch end,
+      on_done = function(ok, err, result, info)
+        if cancel_epoch ~= self.cancel_epoch then callback(false, "request cancelled"); return end
+        local response_error = agent:parse_response_error(result)
+        if ok and not is_http_error(info) and not response_error then
+          if conversation and conversation.append_raw_response then
+            conversation:append_raw_response("anthropic-title-response", result)
+          end
+          local title = agent:parse_title_response(result)
+          if title and title ~= "" then
+            callback(true, nil, title, { info = info })
+          else
+            callback(false, "conversation title response was empty", nil, { info = info })
+          end
+        else
+          if conversation and conversation.append_raw_response and result ~= nil then
+            conversation:append_raw_response("anthropic-title-error", result)
+          end
+          callback(false, request_error("Conversation title generation", agent, info, response_error or result, err), nil, { info = info })
+        end
+      end
+    })
+  end, cancelled)
 end
 
 ---Handle send.
@@ -1278,6 +1324,20 @@ function AnthropicBackend:send(agent, conversation, callback)
   end
 
   local post_once
+  local function continue_server_turn(text, blocks, round)
+    if not blocks or #blocks == 0 then fail("Provider paused without resumable content"); return end
+    if text and text ~= "" then
+      callback(true, nil, text, { partial = true, cumulative = true })
+      callback(true, nil, nil, { event = "finalize_pending_assistant" })
+    end
+    conversation:add("tool_call", "", { meta = { provider_only = true,
+      provider_message = { role = "assistant", content = blocks } } })
+    core.add_background_thread(function()
+      if is_cancelled() then fail("request cancelled"); return end
+      chunks = {}
+      post_once((round or 0) + 1)
+    end)
+  end
   ---Handle request tool approval.
   local function request_tool_approval(calls, round, defer_continuation)
     if not calls_include_tool(agent, calls, "implement_plan") and finish_plan_if_complete() then return end
@@ -1597,6 +1657,7 @@ function AnthropicBackend:send(agent, conversation, callback)
 
   ---Handle send streaming.
   local function send_streaming(payload, body, round, tools_available)
+    local response_stop_reason
     local saw_message_stop = false
     local response_info
     local pending = ""
@@ -1691,6 +1752,8 @@ function AnthropicBackend:send(agent, conversation, callback)
       record_stream_event(event_type, data)
       local decoded = json.decode(data)
       if type(decoded) ~= "table" then return end
+      if decoded.error then stream_error = decoded.error; return end
+      if event_type == "message" then event_type = decoded.type or event_type end
 
       if event_type == "message_start" then
         local msg = decoded.message
@@ -1704,16 +1767,13 @@ function AnthropicBackend:send(agent, conversation, callback)
       if event_type == "content_block_start" then
         local block = decoded.content_block or {}
         local index = decoded.index or 0
-        content_blocks[index] = {
-          type = block.type,
-          id = block.id,
-          name = block.name,
-          text = "",
-          thinking = tostring(block.thinking or ""),
-          signature = block.signature,
-          data = block.data,
-          arguments_text = ""
-        }
+        content_blocks[index] = Tool.clone_table(block)
+        content_blocks[index].arguments_text = ""
+        if block.type == "text" and type(block.text) == "string" and block.text ~= "" then
+          table.insert(chunks, block.text)
+          partial_text = partial_text .. block.text
+          if emit_text then emit_partial(false) end
+        end
         if block.type == "thinking" then
           reasoning_text = reasoning_text .. tostring(block.thinking or block.text or "")
           emit_reasoning(false)
@@ -1744,6 +1804,9 @@ function AnthropicBackend:send(agent, conversation, callback)
           emit_reasoning(false)
         elseif delta.type == "signature_delta" then
           if block then block.signature = (block.signature or "") .. (delta.signature or "") end
+        elseif delta.type == "citations_delta" and block then
+          block.citations = block.citations or {}
+          table.insert(block.citations, delta.citation)
         end
         return
       end
@@ -1751,6 +1814,7 @@ function AnthropicBackend:send(agent, conversation, callback)
       if event_type == "content_block_stop" then
         local index = decoded.index or 0
         local block = content_blocks[index]
+        if block then block.complete = true end
         if block and block.type == "tool_use" and block.name and block.name ~= "" then
           has_streamed_tool_calls = true
         end
@@ -1760,9 +1824,11 @@ function AnthropicBackend:send(agent, conversation, callback)
       if event_type == "message_delta" then
         local delta = decoded.delta or {}
         local stop_reason = delta.stop_reason
+        response_stop_reason = stop_reason or response_stop_reason
         stream_error = agent:parse_response_error({ stop_reason = stop_reason }) or stream_error
         local msg_usage = decoded.usage
         if msg_usage then
+          if agent.messages_provider == "deepseek" then usage = nil end
           update_usage(msg_usage)
         end
         if stop_reason == "end_turn" or stop_reason == "stop_sequence" then
@@ -1839,16 +1905,15 @@ function AnthropicBackend:send(agent, conversation, callback)
               local block = content_blocks[index]
               if block and block.type == "tool_use" and block.name and block.name ~= "" then
                 local arguments = {}
-                local ok_decode, decoded = pcall(json.decode, block.arguments_text or "{}")
+                local arguments_text = block.arguments_text ~= "" and block.arguments_text or jsonutil.encode(block.input or {})
+                local ok_decode, decoded = pcall(json.decode, arguments_text)
                 if ok_decode and type(decoded) == "table" then arguments = decoded end
-                local invalid_arguments = block.arguments_text
-                  and block.arguments_text ~= ""
-                  and not (ok_decode and type(decoded) == "table")
+                local invalid_arguments = not block.complete or not (ok_decode and type(decoded) == "table")
                 table.insert(tool_calls, {
                   id = block.id or ("call_anthropic_" .. tostring(index)),
                   name = block.name,
                   arguments = arguments,
-                  arguments_text = block.arguments_text or "{}",
+                  arguments_text = arguments_text,
                   invalid_arguments = invalid_arguments,
                   invalid_arguments_error = invalid_arguments and tostring(decoded) or nil,
                   format = "anthropic",
@@ -1874,6 +1939,8 @@ function AnthropicBackend:send(agent, conversation, callback)
           if stream_error then
             conversation:append_raw_response("anthropic-stream-error", stream_error)
             fail(request_error("Chat request", agent, info, stream_error, err), info, stream_error)
+          elseif response_stop_reason == "pause_turn" then
+            continue_server_turn(final_text, streamed_content_blocks(content_blocks), round)
           elseif has_streamed_tool_calls and final_is_completed_plan then
             if calls_include_tool(agent, tool_calls, "implement_plan") then
               compact_after_done()
@@ -1881,7 +1948,7 @@ function AnthropicBackend:send(agent, conversation, callback)
               partial_text = ""
               request_tool_approval(tool_calls, round or 0, true)
             else
-              finish(final_text, info, usage, { auto_implement_plan = true })
+              finish(final_text, info, usage, { auto_implement_plan = true, provider_content = streamed_content_blocks(content_blocks) })
             end
           elseif has_streamed_tool_calls and #tool_calls > 0 then
             compact_after_done()
@@ -1897,7 +1964,8 @@ function AnthropicBackend:send(agent, conversation, callback)
             emit_partial(true)
             final_text = strip_text_tool_call_blocks(final_text)
             finish(final_text, info, usage, {
-              auto_implement_plan = final_should_auto_implement
+              auto_implement_plan = final_should_auto_implement,
+              provider_content = streamed_content_blocks(content_blocks)
             })
           end
         else
@@ -1954,6 +2022,10 @@ function AnthropicBackend:send(agent, conversation, callback)
           if parsed_usage and conversation.set_usage then
             conversation:set_usage(parsed_usage)
           end
+          if result.stop_reason == "pause_turn" then
+            continue_server_turn(response_text, agent:response_content_blocks(result), round)
+            return
+          end
           local response_is_completed_plan = is_plan_mode(agent, conversation)
             and contains_completed_plan(response_text)
           if tool_calls and #tool_calls > 0 and response_is_completed_plan then
@@ -1962,7 +2034,7 @@ function AnthropicBackend:send(agent, conversation, callback)
               request_tool_approval(tool_calls, round, false)
             else
               finish(response_text, info, parsed_usage, {
-                auto_implement_plan = true
+                auto_implement_plan = true, provider_content = agent:response_content_blocks(result)
               })
             end
           elseif tool_calls and #tool_calls > 0 then
@@ -1971,7 +2043,8 @@ function AnthropicBackend:send(agent, conversation, callback)
           else
             response_text = strip_text_tool_call_blocks(response_text)
             finish(response_text, info, parsed_usage, {
-              auto_implement_plan = response_is_completed_plan
+              auto_implement_plan = response_is_completed_plan,
+              provider_content = agent:response_content_blocks(result)
             })
           end
         else

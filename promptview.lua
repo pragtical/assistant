@@ -1845,6 +1845,10 @@ function PromptView:dispatch_prompt_turn(text)
         self.pending_assistant.meta = self.pending_assistant.meta or {}
         self.pending_assistant.meta.provider_reasoning_content = meta.provider_reasoning_content
       end
+      if meta and type(meta.provider_content) == "table" then
+        self.pending_assistant.meta = self.pending_assistant.meta or {}
+        self.pending_assistant.meta.provider_content = meta.provider_content
+      end
       self.conversation:touch()
       if meta and meta.done then
         self:commit_streaming_transcript(self.pending_assistant)
@@ -2590,11 +2594,14 @@ function PromptView:open_model_dialog()
       core.warn("Assistant: no models reported by %s", self.agent.display_name or self.agent.name)
       return
     end
-    local dialog = ModelDialog(models, self.agent.model, self.agent:configured_reasoning_effort())
+    local reasoning_options = self.agent.reasoning_options and function(model) return self.agent:reasoning_options(model) end
+    local dialog = ModelDialog(models, self.agent.model, self.agent:display_reasoning_effort(), reasoning_options)
     self.model_dialog = dialog
     dialog.on_submit = function(_, model, reasoning_effort)
       self.agent.model = model
       self.agent.reasoning_effort = reasoning_effort
+      self.agent.reasoning_effort_inherited = false
+      if self.agent.configure_provider then self.agent:configure_provider({}) end
       self.conversation.model = model
       self.conversation.reasoning_effort = reasoning_effort
       self.conversation:touch()

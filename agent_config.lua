@@ -25,6 +25,14 @@ local REASONING_EFFORT_VALUES = {
   { "High", "high" }
 }
 
+local MESSAGES_REASONING_VALUES = {
+  { "Default", "" }, { "None", "none" }, { "Low", "low" },
+  { "Medium", "medium" }, { "High", "high" }, { "Extra High", "xhigh" }, { "Max", "max" }
+}
+local DEEPSEEK_REASONING_VALUES = {
+  { "Default", "" }, { "None", "none" }, { "Low", "low" }, { "High", "high" }, { "Max", "max" }
+}
+
 local DEFAULTS = {
   ollama = {
     model = "llama3.1",
@@ -60,7 +68,7 @@ local DEFAULTS = {
     command = "copilot"
   },
   anthropic = {
-    model = "claude-sonnet-4-20250514",
+    model = "claude-sonnet-5-5",
     base_url = "https://api.anthropic.com",
     api_key_env = "ANTHROPIC_API_KEY"
   },
@@ -162,7 +170,7 @@ local AGENT_SPECS = {
       { label = "Base URL", path = "base_url", type = "string", default = DEFAULTS.anthropic.base_url },
       { label = "API Key Environment", path = "api_key_env", type = "string", default = DEFAULTS.anthropic.api_key_env },
       { label = "API Key", path = "api_key", type = "string" },
-      { label = "Reasoning Effort", path = "reasoning_effort", type = "selection", values = REASONING_EFFORT_VALUES }
+      { label = "Reasoning Effort", path = "reasoning_effort", type = "selection", values = MESSAGES_REASONING_VALUES }
     }
   },
   {
@@ -184,7 +192,7 @@ local AGENT_SPECS = {
       { label = "Base URL", path = "base_url", type = "string", default = DEFAULTS.deepseek_anthropic.base_url },
       { label = "API Key Environment", path = "api_key_env", type = "string", default = DEFAULTS.deepseek_anthropic.api_key_env },
       { label = "API Key", path = "api_key", type = "string" },
-      { label = "Reasoning Effort", path = "reasoning_effort", type = "selection", values = REASONING_EFFORT_VALUES }
+      { label = "Reasoning Effort", path = "reasoning_effort", type = "selection", values = DEEPSEEK_REASONING_VALUES }
     }
   },
   {

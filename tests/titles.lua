@@ -72,11 +72,11 @@ test.describe("conversation title recovery", function()
     end
   end)
 
-  test.it("explicitly disables Anthropic title thinking", function(context)
+  test.it("uses the model's supported no-upfront-thinking mode for Anthropic titles", function(context)
     local agent = Anthropic({ reasoning_effort = "high" })
     local conversation = Conversation(agent, context.project)
     local before = json.encode(agent:build_payload(conversation))
-    test.equal(agent:build_title_payload("Create Tetris").thinking.type, "disabled")
+    test.equal(agent:build_title_payload("Create Tetris").thinking.type, "between_tools")
     test.equal(json.encode(agent:build_payload(conversation)), before)
   end)
 

@@ -1,6 +1,6 @@
 package.path = "./?.lua;./?/init.lua;" .. package.path
 
-for _, name in ipairs({ "web.browser", "web.runtime", "web.setup", "web.sha256", "ui.websearchsetup",
+for _, name in ipairs({ "web.browser", "web.runtime", "web.setup", "web.sha256", "ui.websearchsetup", "agent.anthropic_models",
   "backend.acp_elicitation", "backend.appserver_session", "ui.codexcontrols", "ui.acpinteraction", "ui.acpconfigdialog" }) do
   local module_name = name
   package.preload["plugins.assistant." .. module_name] = function()

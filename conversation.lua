@@ -1340,7 +1340,8 @@ function Conversation:to_provider_messages()
       include = false
     end
     if include and assistant_before_tool_call[i] then
-      if content ~= "" then
+      local next_meta = self.messages[i + 1].meta
+      if content ~= "" and not (next_meta and next_meta.provider_only and next_meta.provider_message) then
         local provider_message = { role = "assistant", content = content }
         if msg.meta
           and type(msg.meta.provider_reasoning_content) == "string"
@@ -1365,7 +1366,8 @@ function Conversation:to_provider_messages()
       and role ~= "error"
       and not (role == "assistant" and content == "")
     then
-      local provider_message = { role = role, content = msg.message or "" }
+      local provider_message = { role = role, content = role == "assistant" and msg.meta
+        and msg.meta.provider_content or msg.message or "" }
       if role == "assistant"
         and msg.meta
         and type(msg.meta.provider_reasoning_content) == "string"

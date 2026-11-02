@@ -93,6 +93,15 @@ API key authentication. Kimi uses `https://api.moonshot.ai`; set
 and Kimi Code authentication are separate from this API integration. K3 models
 accept Low, High, or Max reasoning effort and cannot disable thinking.
 
+Anthropic uses API version 2026-10-21 and discovers available models and
+capabilities from the provider. Model selection shows supported reasoning
+choices. Sampling settings such as temperature and top-p are not sent to native
+Anthropic requests because that API version no longer accepts them.
+
+DeepSeek Anthropic uses DeepSeek's own model catalog. Flash supports image
+inputs; Pro does not. Its None, Low, High, and Max reasoning choices are separate
+from native Anthropic's model-specific thinking modes.
+
 ## Optional Browser Search
 
 HTTP search is the default and needs no browser dependencies. Browser search

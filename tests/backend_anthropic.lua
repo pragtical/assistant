@@ -427,7 +427,7 @@ test.describe("assistant Anthropic backend", function()
     test.equal(result_message.content[2].tool_use_id, "call_exec")
   end)
 
-  test.it("keeps immediate Anthropic tool result messages pure", function()
+  test.it("places tool results before accompanying user text without losing it", function()
     local agent = tools.register_agent_tools(DeepSeekAnthropic({ stream = false }))
     local conversation = Conversation(agent, "project")
     conversation:add("tool_call", "Tool: read", {
@@ -476,9 +476,10 @@ test.describe("assistant Anthropic backend", function()
 
     test.not_nil(result_message)
     test.equal(result_message.role, "user")
-    test.equal(#result_message.content, 1)
+    test.equal(#result_message.content, 2)
     test.equal(result_message.content[1].type, "tool_result")
     test.equal(result_message.content[1].tool_use_id, "call_read")
+    test.equal(result_message.content[2].text, "Tool result follows.")
   end)
 
   test.it("does not merge tool results into normal user messages", function()

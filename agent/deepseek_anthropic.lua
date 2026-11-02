@@ -7,21 +7,21 @@ local DeepSeekAnthropic = Anthropic:extend()
 
 local DEFAULT_REASONING_EFFORT = "low"
 local DEEPSEEK_ANTHROPIC_REASONING_EFFORT_VALUES = {
-  low = true,
-  medium = true,
-  high = true
+  low = "low", minimal = "low", medium = "high", high = "high",
+  xhigh = "high", max = "max", ultra = "max"
 }
 
 ---Create a new instance.
 ---@param options table|nil
 function DeepSeekAnthropic:new(options)
   options = options or {}
+  local custom_metadata = options.model_metadata or {}
   options.name = options.name or "deepseek_anthropic"
   options.display_name = options.display_name or "DeepSeek Anthropic"
   options.backend = options.backend or "anthropic"
   options.base_url = options.base_url or "https://api.deepseek.com/anthropic"
   options.endpoint = options.endpoint or "/v1/messages"
-  options.models_endpoint = options.models_endpoint or "/v1/models"
+  options.models_endpoint = options.models_endpoint or "/models"
   options.api_format = options.api_format or "anthropic-messages"
   options.stream_format = options.stream_format or "anthropic-sse"
   options.model = options.model or "deepseek-v4-pro"
@@ -42,9 +42,12 @@ function DeepSeekAnthropic:new(options)
     stream_responses = true,
     tool_calling = true,
     local_compact = true,
-    vision = false
+    vision = true
   }, options.capabilities)
   Anthropic.super.new(self, options)
+  self.messages_provider = "deepseek"
+  self.messages_metadata_overrides = custom_metadata
+  self.messages_context_explicit = options.options and options.options.context ~= nil
   self.default_reasoning_effort = options.default_reasoning_effort
 end
 
@@ -62,9 +65,25 @@ function DeepSeekAnthropic:configured_deepseek_reasoning_effort()
   if self:has_explicit_reasoning_effort() then
     local effort = self.reasoning_effort:match("^%s*(.-)%s*$")
     if effort == "none" then return nil end
-    if DEEPSEEK_ANTHROPIC_REASONING_EFFORT_VALUES[effort] then return effort end
+    if DEEPSEEK_ANTHROPIC_REASONING_EFFORT_VALUES[effort] then return DEEPSEEK_ANTHROPIC_REASONING_EFFORT_VALUES[effort] end
   end
   return self.default_reasoning_effort or DEFAULT_REASONING_EFFORT
+end
+
+function DeepSeekAnthropic:get_models_url()
+  if self.models_endpoint:match("^https?://") then return self.models_endpoint end
+  return self.base_url:gsub("/+$", ""):gsub("/anthropic$", "") .. self.models_endpoint
+end
+
+function DeepSeekAnthropic:get_model_metadata_url()
+  return self:get_models_url()
+end
+
+function DeepSeekAnthropic:build_compact_payload(conversation)
+  local payload = DeepSeekAnthropic.super.build_compact_payload(self, conversation)
+  payload.thinking = { type = "disabled" }
+  payload.max_tokens = 4096
+  return payload
 end
 
 ---Return the reasoning effort that should be shown in the UI.

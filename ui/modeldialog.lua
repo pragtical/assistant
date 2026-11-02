@@ -29,13 +29,16 @@ local ModelDialog = Dialog:extend()
 ---@param models string[]
 ---@param current_model string|nil
 ---@param current_reasoning_effort string|nil
-function ModelDialog:new(models, current_model, current_reasoning_effort)
+---@param reasoning_options? fun(model: string?): table[]
+function ModelDialog:new(models, current_model, current_reasoning_effort, reasoning_options)
   ModelDialog.super.new(self, "Assistant Model")
 
   self.type_name = "plugins.assistant.ui.ModelDialog"
   self.models = models or {}
   self.current_model = current_model
   self.current_reasoning_effort = current_reasoning_effort
+  self.reasoning_options_for_model = reasoning_options
+  self.reasoning_options = REASONING_OPTIONS
 
   self.model_label = Label(self.panel, "Model")
   self.filter_textbox = TextBox(self.panel, "", "filter models...")
@@ -65,6 +68,7 @@ function ModelDialog:new(models, current_model, current_reasoning_effort)
     self:add_model(model)
   end
   self:select_model(current_model)
+  self:refresh_reasoning_options()
 
   local this = self
   self.filter_textbox.on_change = function(_, value)
@@ -98,13 +102,31 @@ end
 ---@param effort string|nil
 function ModelDialog:select_reasoning_effort(effort)
   effort = effort or "none"
-  for idx, option in ipairs(REASONING_OPTIONS) do
+  for idx, option in ipairs(self.reasoning_options) do
     if option.value == effort then
       self.reasoning_select:set_selected(idx)
       return
     end
   end
   self.reasoning_select:set_selected(1)
+end
+
+function ModelDialog:refresh_reasoning_options()
+  if not self.reasoning_options_for_model then return end
+  local model = self:get_selected_model()
+  if self.reasoning_model == model then return end
+  local previous = self.reasoning_model and self.reasoning_select:get_selected_data() or self.current_reasoning_effort
+  self.reasoning_model = model
+  self.reasoning_options = self.reasoning_options_for_model(model)
+  self.reasoning_select.list:clear()
+  self.reasoning_select:set_label("Reasoning")
+  for _, option in ipairs(self.reasoning_options) do self.reasoning_select:add_option(option.label, option.value) end
+  self:select_reasoning_effort(previous)
+end
+
+function ModelDialog:update()
+  self:refresh_reasoning_options()
+  return ModelDialog.super.update(self)
 end
 
 ---Add model.
@@ -145,6 +167,7 @@ end
 
 ---Submit the current selection or prompt.
 function ModelDialog:submit()
+  self:refresh_reasoning_options()
   local model = self:get_selected_model()
   if not model then
     MessageBox.error("Assistant Model", "Select a model.")

@@ -135,6 +135,30 @@ framed reads, stderr draining, cancellation, and process cleanup.
 
 ### Provider Implementation Constraints
 
+Native Anthropic Messages requests use API version 2026-10-21. Omit temperature,
+top_p, and top_k from conversation, title, and compaction requests. Discover
+models through /v1/models with bounded pagination and use advertised thinking,
+effort, image-input, and token-limit capabilities. `agent/anthropic_models.lua`
+owns capability selection and conservative offline defaults; do not replace
+server capabilities with guesses from a model name.
+
+Some models cannot disable thinking, and Sonnet 5.5 uses between_tools instead
+of disabled. Auxiliary requests must use a supported mode and sufficient output
+headroom without mutating conversation reasoning. Preserve signed/omitted and
+redacted thinking, citations, server-tool blocks, and initial streamed content.
+Keep server-side tools separate from client tool execution. Resume pause_turn
+with the original content and respect cancellation. Usage counters are
+cumulative, not additive between message_start and message_delta.
+
+DeepSeek's Anthropic adapter uses the separate /models endpoint at the API root,
+not /anthropic/v1/models. Normalize documented effort aliases to low/high/max,
+disable thinking explicitly for titles and compaction, and enable vision only
+for models advertising it. DeepSeek's final message_delta usage is authoritative.
+Consult the official references when changing these rules:
+https://platform.claude.com/docs/en/api/migration-2026-10-21
+https://platform.claude.com/docs/en/api/models/list
+https://api-docs.deepseek.com/api/create-message/
+
 Codex app-server must use one persistent JSONL reader for replies, idle updates,
 approvals, and background turns. Session/RPC orchestration lives in
 `backend/appserver_session.lua`. Unsupported client requests must receive an

@@ -2,12 +2,16 @@ local common = require "core.common"
 local json = require "core.json"
 local history_normalizer = require "plugins.assistant.history_normalizer"
 local Agent = require "plugins.assistant.agent"
+local Models = require "plugins.assistant.agent.anthropic_models"
 
 ---Anthropic Messages API agent.
 ---
 ---Handles Anthropic's content-block message format, top-level system prompt,
 ---tool_use/tool_result content blocks, and Anthropic-specific tool schemas.
 ---@class assistant.agent.Anthropic : assistant.Agent
+---@field messages_provider string
+---@field messages_models table<string, table>|nil
+---@field anthropic_version string|nil
 local Anthropic = Agent:extend()
 
 ---Create a new instance.
@@ -22,16 +26,18 @@ function Anthropic:new(options)
   options.models_endpoint = options.models_endpoint or "/v1/models"
   options.api_format = options.api_format or "anthropic-messages"
   options.stream_format = options.stream_format or "anthropic-sse"
-  options.model = options.model or "claude-sonnet-4-20250514"
+  options.model = options.model or "claude-sonnet-5-5"
+  local context, output = Models.default_limits(options.model, "anthropic")
+  local custom_metadata = options.model_metadata or {}
   options.api_key_env = options.api_key_env or "ANTHROPIC_API_KEY"
   options.model_metadata = common.merge({
     preferred_timeout_ms = 300000,
-    context_window = 200000,
+    context_window = context,
     stream_tool_calls = true,
     parallel_tool_calls = false,
     reports_usage = true,
     default_max_tokens = 8192,
-    max_output_tokens = 65536
+    max_output_tokens = output
   }, options.model_metadata)
   options.capabilities = common.merge({
     reports_usage = true,
@@ -42,6 +48,60 @@ function Anthropic:new(options)
     vision = true
   }, options.capabilities)
   self.super.new(self, options)
+  self.messages_provider = "anthropic"
+  self.messages_metadata_overrides = custom_metadata
+  self.messages_context_explicit = options.options and options.options.context ~= nil
+  self.anthropic_version = options.anthropic_version or "2026-10-21"
+end
+
+---@param conf table
+function Anthropic:configure_provider(conf)
+  self.anthropic_version = conf.anthropic_version or self.anthropic_version
+  Models.select(self)
+end
+
+---@param name string
+---@return boolean
+function Anthropic:has_capability(name)
+  if name == "vision" then return self.capabilities.vision ~= false and Models.vision(self) end
+  return Anthropic.super.has_capability(self, name)
+end
+
+---@param model string|nil
+---@return table[]
+function Anthropic:reasoning_options(model)
+  return Models.reasoning_options(self, model)
+end
+
+---@return string|nil
+function Anthropic:configured_reasoning_effort()
+  local conf = require("core.config").plugins.assistant or {}
+  local value = self.reasoning_effort or conf.reasoning_effort
+  local choices = self:reasoning_options()
+  for _, option in ipairs(choices) do if option.value == value and value ~= "" then return value end end
+  if value == "none" then return choices[1].value ~= "" and choices[1].value or nil end
+end
+
+---@param result table|nil
+---@return string[]
+function Anthropic:parse_models_response(result)
+  return Models.remember(self, result)
+end
+
+---@return string
+function Anthropic:get_model_metadata_url()
+  return self:get_models_url() .. "/" .. self.model
+end
+
+---@param result table|nil
+---@return table
+function Anthropic:parse_model_metadata(result)
+  Models.remember(self, result)
+  if type(result) == "table" and type(result.id) == "string" then
+    self.messages_models[self.model] = result
+    Models.select(self)
+  end
+  return self.model_metadata
 end
 
 ---Return the headers.
@@ -50,7 +110,7 @@ end
 function Anthropic:get_headers()
   local headers = {
     ["Content-Type"] = "application/json",
-    ["anthropic-version"] = "2023-06-01"
+    ["anthropic-version"] = self.anthropic_version or "2026-10-21"
   }
   local key = self:get_api_key()
   if key and key ~= "" then
@@ -136,11 +196,15 @@ local function convert_to_anthropic_format(agent, messages)
     }
   end
 
-  local function normalize_content_blocks(blocks)
+  local function normalize_content_blocks(blocks, role)
     if type(blocks) ~= "table" then return blocks end
     local normalized = {}
     for _, block in ipairs(blocks) do
-      if type(block) == "table" and block.type == "image_url" then
+      if type(block) == "table" and role == "assistant" and (block.type == "image" or block.type == "image_url") then
+        -- Image inputs belong to user messages, never assistant replay.
+      elseif type(block) == "table" and block.type == "redacted_thinking" and agent.messages_provider == "deepseek" then
+        -- DeepSeek does not accept Anthropic's opaque redacted block type.
+      elseif type(block) == "table" and block.type == "image_url" then
         local image_url = block.image_url
         local url = type(image_url) == "table" and image_url.url or image_url
         local source = image_source_from_data_url(url)
@@ -156,7 +220,17 @@ local function convert_to_anthropic_format(agent, messages)
       then
         -- Drop restored image blocks for providers that do not accept images.
       else
-        table.insert(normalized, block)
+        local value = block
+        if type(block) == "table" and role == "user" then
+          if block.type == "text" and block.citations then
+            value = common.merge({}, block)
+            value.citations = nil
+          elseif block.type == "tool_result" and type(block.content) == "table" then
+            value = common.merge({}, block)
+            value.content = normalize_content_blocks(block.content, role)
+          end
+        end
+        table.insert(normalized, value)
       end
     end
     return normalized
@@ -187,7 +261,7 @@ local function convert_to_anthropic_format(agent, messages)
       -- If content is already a table (e.g., from tool_result provider_messages),
       -- use it directly
       if type(content) == "table" then
-        blocks = normalize_content_blocks(content)
+        blocks = normalize_content_blocks(content, role)
       else
         table.insert(blocks, { type = "text", text = tostring(content) })
       end
@@ -211,7 +285,7 @@ local function convert_to_anthropic_format(agent, messages)
       local blocks = {}
       -- Add text content if present
       if type(content) == "table" then
-        blocks = normalize_content_blocks(content)
+        blocks = normalize_content_blocks(content, role)
       elseif content and content ~= "" then
         table.insert(blocks, { type = "text", text = tostring(content) })
       end
@@ -344,20 +418,25 @@ local function convert_to_anthropic_format(agent, messages)
           ids = tool_use_ids(message)
         until #ids == 0
 
-        local result_content = {}
+        local result_content, trailing_content = {}, {}
         local results = {}
+        local wanted = {}
+        for _, id in ipairs(required) do wanted[id] = true end
         while index <= #messages and has_tool_result(messages[index]) do
           for _, block in ipairs(messages[index].content or {}) do
             if type(block) == "table" and block.type == "tool_result" then
-              table.insert(result_content, block)
               local id = tostring(block.tool_use_id or "")
-              if id ~= "" then results[id] = true end
-            end
+              if wanted[id] and not results[id] then
+                table.insert(result_content, block)
+                results[id] = true
+              end
+            else table.insert(trailing_content, block) end
           end
           index = index + 1
         end
 
         if all_results_present(required, results) then
+          for _, block in ipairs(trailing_content) do table.insert(result_content, block) end
           table.insert(repaired, {
             role = "assistant",
             content = assistant_content
@@ -397,7 +476,7 @@ local function convert_to_anthropic_format(agent, messages)
       if #ids > 0 then
         local next_message = messages[index + 1]
         local results = tool_result_ids(next_message)
-        if is_tool_result_blocks(next_message and next_message.content)
+        if has_tool_result(next_message)
           and all_results_present(ids, results)
         then
           table.insert(repaired, message)
@@ -431,6 +510,8 @@ end
 ---@param conversation assistant.Conversation
 ---@return table payload
 function Anthropic:build_payload(conversation)
+  Models.select(self)
+  if conversation.options and not self.messages_context_explicit then conversation.options.context = self.model_metadata.context_window end
   local max_tokens = self:generation_budget(conversation)
     or self:context_generation_budget(conversation)
     or 8192
@@ -450,7 +531,7 @@ function Anthropic:build_payload(conversation)
   local tools = self:has_capability("tool_calling")
     and self:generate_tools_info(self:tool_names_for_mode(conversation))
   if tools then payload.tools = tools end
-  return payload
+  return Models.configure_request(self, payload, "conversation")
 end
 
 ---Return native Anthropic response content blocks that should be replayed.
@@ -469,7 +550,8 @@ end
 ---@param conversation assistant.Conversation
 ---@return table payload
 function Anthropic:build_compact_payload(conversation)
-  local max_tokens = 1024
+  Models.select(self)
+  local max_tokens = 4096
   local payload = {
     model = self.model,
     max_tokens = max_tokens,
@@ -485,16 +567,17 @@ function Anthropic:build_compact_payload(conversation)
     stream = false,
     temperature = 0.1
   }
-  return payload
+  return Models.configure_request(self, payload, "compact")
 end
 
 ---Build title payload.
 ---@param prompt string
 ---@return table payload
 function Anthropic:build_title_payload(prompt)
-  return {
+  Models.select(self)
+  local payload = {
     model = self.model,
-    max_tokens = 32,
+    max_tokens = 256,
     thinking = { type = "disabled" },
     system = self:get_title_instructions(),
     messages = {
@@ -508,6 +591,7 @@ function Anthropic:build_title_payload(prompt)
     stream = false,
     temperature = 0.1
   }
+  return Models.configure_request(self, payload, "title")
 end
 
 ---Parse response.
@@ -617,6 +701,7 @@ function Anthropic:parse_usage(result)
     output_tokens = output,
     cache_creation_input_tokens = cache_creation,
     cache_read_input_tokens = cache_read,
+    server_tool_use = type(usage.server_tool_use) == "table" and usage.server_tool_use or nil,
     total_tokens = total_input + (output or 0),
     context = usage.context
   }
