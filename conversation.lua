@@ -1,6 +1,7 @@
 local core = require "core"
 local common = require "core.common"
 local config = require "core.config"
+local storage = require "core.storage"
 local jsonutil = require "plugins.assistant.jsonutil"
 local permission = require "plugins.assistant.permission"
 local Tool = require "plugins.assistant.tool"
@@ -86,48 +87,32 @@ local function read_file(path)
   return table.concat(chunks)
 end
 
----Write file.
-local function write_file(path, text)
-  local fp, err = io.open(path, "wb")
-  if not fp then return false, err end
-  text = tostring(text or "")
-  for index = 1, #text, FILE_CHUNK_SIZE do
-    fp:write(text:sub(index, index + FILE_CHUNK_SIZE - 1))
-    yield_ui()
-  end
-  fp:close()
-  yield_ui()
-  return true
+---Map existing persistence paths onto core.storage without moving saved data.
+local function storage_location(path)
+  local directory = common.dirname(path)
+  return common.basename(directory), common.basename(path), common.dirname(directory)
 end
 
----Load a Lua file that returns a table.
+---Load structured state through the editor's data-only project storage.
 ---@param path string
 ---@return table|nil value
 local function load_table(path)
-  if not system.get_file_info(path) then return nil end
-  local chunk, err = loadfile(path, "t", {})
-  if not chunk then
-    core.error("Assistant: could not load %s: %s", path, err)
-    return nil
-  end
-  local ok, value = pcall(chunk)
-  if not ok then
-    core.error("Assistant: could not read %s: %s", path, value)
-    return nil
-  end
+  local value = storage.load(storage_location(path))
   if type(value) ~= "table" then return nil end
   return value
 end
 
----Write a Lua file that returns a serialized table.
+---Save structured state through the editor's storage API.
 ---@param path string
 ---@param value table
 ---@return boolean
 local function write_table(path, value)
-  return write_file(path, "return " .. common.serialize(value, {
-    pretty = true,
-    sort = true
-  }))
+  local module, key, directory = storage_location(path)
+  return storage.save(module, key, value, directory)
+end
+
+local function stored_keys(directory)
+  return storage.keys(common.basename(directory), common.dirname(directory))
 end
 
 ---Handle sanitize id.
@@ -447,7 +432,7 @@ end
 local function lua_file_ids(dir)
   local ids = {}
   local count = 0
-  for _, filename in ipairs(system.list_dir(dir) or {}) do
+  for _, filename in ipairs(stored_keys(dir)) do
     local id = filename:match("^(.*)%.lua$")
     if id then
       ids[id] = true
@@ -487,7 +472,6 @@ end
 ---@param items table[]
 ---@return boolean
 local function write_index(project_dir, path, items)
-  if not mkdirp(Conversation.assistant_dir(project_dir)) then return false end
   return write_table(path, {
     version = 1,
     updated_at = now(),
@@ -601,7 +585,7 @@ end
 ---@return table[] items
 local function rebuild_index(project_dir, item_dir, index_path, mapper, sorter)
   local items = {}
-  for _, filename in ipairs(system.list_dir(item_dir) or {}) do
+  for _, filename in ipairs(stored_keys(item_dir)) do
     if filename:match("%.lua$") then
       local decoded = load_table(item_dir .. PATHSEP .. filename)
       if type(decoded) == "table" then
@@ -648,7 +632,7 @@ function Conversation.list_memories(project_dir, options)
     return rebuild_index(project_dir, dir, index_path, memory_index_item, sort_memory_items)
   end
   local result = {}
-  for _, filename in ipairs(system.list_dir(dir) or {}) do
+  for _, filename in ipairs(stored_keys(dir)) do
     if filename:match("%.lua$") then
       local decoded = load_table(dir .. PATHSEP .. filename)
       if type(decoded) == "table" then
@@ -669,7 +653,6 @@ end
 ---@return table|nil memory
 function Conversation.add_memory(project_dir, title, content)
   project_dir = project_dir_or_default(project_dir)
-  if not mkdirp(Conversation.memories_dir(project_dir)) then return nil end
   local item = {
     id = make_id(),
     title = title or "Memory",
@@ -793,7 +776,8 @@ function Conversation.delete_memory(project_dir, id)
   project_dir = project_dir_or_default(project_dir)
   local path = Conversation.memory_path(project_dir, id)
   if system.get_file_info(path) then
-    os.remove(path)
+    storage.clear(storage_location(path))
+    if system.get_file_info(path) then return false end
     remove_index_item(project_dir, Conversation.memories_index_path(project_dir), id, sort_memory_items)
     return true
   end
@@ -1564,7 +1548,6 @@ end
 ---@return boolean
 function Conversation:save()
   if not self.project_dir then return false end
-  if not mkdirp(Conversation.sessions_dir(self.project_dir)) then return false end
   local path = Conversation.session_path(self.project_dir, self.id)
   local state = self:to_state()
   local ok = write_table(path, state)
@@ -1665,7 +1648,8 @@ function Conversation.delete(id, project_dir)
   project_dir = project_dir_or_default(project_dir)
   local path = Conversation.session_path(project_dir, id)
   if system.get_file_info(path) then
-    os.remove(path)
+    storage.clear(storage_location(path))
+    if system.get_file_info(path) then return false end
     local raw_path = Conversation.raw_responses_path(project_dir, id)
     if system.get_file_info(raw_path) then
       os.remove(raw_path)

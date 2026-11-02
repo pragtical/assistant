@@ -16,6 +16,7 @@ local Anthropic = require "plugins.assistant.agent.anthropic"
 local Conversation = require "plugins.assistant.conversation"
 local PromptView = require "plugins.assistant.promptview"
 local http = require "core.http"
+local storage = require "core.storage"
 
 local function factory(handler, messages)
   return function(_, receive)
@@ -38,21 +39,42 @@ end
 test.describe("MCP client", function()
   test.before_each(function(ctx)
     ctx.active = core.active_view
-    ctx.rename = os.rename
+    ctx.userdir = USERDIR
     ctx.process_start = process.start
     ctx.add_thread, ctx.time = core.add_thread, system.get_time
-    ctx.load, ctx.path, ctx.resolve, ctx.new, ctx.request = settings.load, settings.path, settings.resolve, Client.new, http.request
+    ctx.load, ctx.resolve, ctx.new, ctx.request = settings.load, settings.resolve, Client.new, http.request
     ctx.conf = config.plugins.assistant.mcp
     config.plugins.assistant.mcp = { enabled = true, servers = {} }
+    ctx.storage_load, ctx.storage_save = storage.load, storage.save
+    ctx.project_stores = {}
+    storage.load = function(module, key, directory)
+      if module ~= "assistant" or key ~= "mcp" and key ~= "mcp.lua" then
+        return ctx.storage_load(module, key, directory)
+      end
+      test.equal(module, "assistant"); test.equal(key, directory and "mcp.lua" or "mcp")
+      local value = ctx.stored
+      if directory then value = ctx.project_stores[directory] end
+      return value and json.decode(jsonutil.encode(value, { literal_strings = true }))
+    end
+    storage.save = function(module, key, value, directory)
+      if module ~= "assistant" or key ~= "mcp" and key ~= "mcp.lua" then
+        return ctx.storage_save(module, key, value, directory)
+      end
+      test.equal(module, "assistant"); test.equal(key, directory and "mcp.lua" or "mcp")
+      local saved = json.decode(jsonutil.encode(value, { literal_strings = true }))
+      if directory then ctx.project_stores[directory] = saved else ctx.stored = saved end
+      return true
+    end
   end)
   test.after_each(function(ctx)
     if ctx.view then ctx.view:try_close(function() end) end
-    os.rename = ctx.rename
+    rawset(_G, "USERDIR", ctx.userdir)
     process.start = ctx.process_start
     core.add_thread, system.get_time = ctx.add_thread, ctx.time
     mcp.close()
-    settings.load, settings.path, settings.resolve, Client.new, http.request = ctx.load, ctx.path, ctx.resolve, ctx.new, ctx.request
+    settings.load, settings.resolve, Client.new, http.request = ctx.load, ctx.resolve, ctx.new, ctx.request
     config.plugins.assistant.mcp = ctx.conf
+    storage.load, storage.save = ctx.storage_load, ctx.storage_save
     if ctx.client then ctx.client:close() end
     if ctx.project then common.rm(ctx.project, true) end
     if ctx.dialog then ctx.dialog:on_close() end
@@ -77,10 +99,74 @@ test.describe("MCP client", function()
     test.equal(settings.import('{"mcpServers":{"docs":{"url":"https://example.com","headers":{"Authorization":"secret"}}}}'), nil)
   end)
 
+  test.it("stores user definitions only through core.storage and supports removal", function(ctx)
+    test.equal(settings.save("synthetic", { command = "example-server", args = { "--read-only" } }), true)
+    test.equal(ctx.stored.version, 1)
+    test.equal(settings.load().synthetic.scope, "user")
+    test.equal(settings.save("synthetic", nil), true)
+    test.equal(next(ctx.stored.servers), nil)
+    test.equal(next((settings.load())), nil)
+  end)
+
+  test.it("reports storage failures without falling back to custom files", function(ctx)
+    storage.save = function() return false end
+    local ok, err = settings.save("synthetic", { command = "example-server" })
+    test.equal(ok, false)
+    test.ok(err:find("editor storage", 1, true))
+    test.equal(ctx.stored, nil)
+    storage.load = function() error("synthetic failure") end
+    local definitions, errors = settings.load()
+    test.equal(next(definitions), nil)
+    test.equal(#errors, 1)
+    test.equal(settings.save("synthetic", { command = "example-server" }), false)
+    storage.load = function() return { version = 99, servers = {} } end
+    test.equal(settings.save("synthetic", { command = "example-server" }), false)
+  end)
+
+  test.it("round-trips user definitions through the actual editor storage API", function(ctx)
+    ctx.project = assistant_test_temp_path("mcp-native-storage")
+    common.mkdirp(ctx.project)
+    local userdir = USERDIR
+    rawset(_G, "USERDIR", ctx.project)
+    storage.load, storage.save = ctx.storage_load, ctx.storage_save
+    local ok, err = pcall(function()
+      test.equal(settings.save("synthetic", { command = "example-server" }), true)
+      local definitions = settings.load()
+      test.equal(definitions.synthetic.spec.command, "example-server")
+      test.ok(system.get_file_info(ctx.project .. "/storage/assistant/mcp"))
+      test.equal(system.get_file_info(ctx.project .. "/assistant/mcp.json"), nil)
+    end)
+    rawset(_G, "USERDIR", userdir)
+    if not ok then error(err) end
+  end)
+
+  test.it("writes pretty serialized project data and rejects executable Lua", function(ctx)
+    ctx.project = assistant_test_temp_path("mcp-project-lua")
+    common.mkdirp(ctx.project)
+    rawset(_G, "USERDIR", ctx.project .. "/user")
+    storage.load, storage.save = ctx.storage_load, ctx.storage_save
+    local arguments = { "Unicode: \195\169", "quote\" slash\\ newline\n", "return os.execute('never')" }
+    test.equal(settings.save("synthetic", { command = "example-server", args = arguments }, ctx.project), true)
+    local path = ctx.project .. "/.pragtical/assistant/mcp.lua"
+    test.ok(path:match("/mcp%.lua$"))
+    local file = assert(io.open(path, "rb"))
+    local text = file:read("*a"); file:close()
+    test.ok(text:find("return {\n", 1, true))
+    local definition = settings.load(ctx.project).synthetic
+    for index, value in ipairs(arguments) do test.equal(definition.spec.args[index], value) end
+    for _, source in ipairs({ "return (function() while true do end end)()", "os.execute('never')",
+      "return { [1] = function() end }", "return { [1] = _G }", "return { [1] = 1 + 2 }" }) do
+      file = assert(io.open(path, "wb")); assert(file:write(source)); file:close()
+      local entries, errors = settings.load(ctx.project)
+      test.equal(next(entries), nil)
+      test.equal(#errors, 1)
+      test.equal(settings.save("other", { command = "example-server" }, ctx.project), false)
+    end
+  end)
+
   test.it("round-trips project configuration and reports scope conflicts", function(ctx)
     ctx.project = assistant_test_temp_path("mcp-config")
     common.mkdirp(ctx.project)
-    settings.path = function(project) return ctx.project .. (project and "/project.json" or "/user.json") end
     test.equal(settings.save("docs", { command = "server" }, ctx.project), true)
     local definitions = settings.load(ctx.project)
     test.equal(definitions.docs.scope, "project")
@@ -98,33 +184,31 @@ test.describe("MCP client", function()
   test.it("replaces existing saved arguments and leaves no temporary config", function(ctx)
     ctx.project = assistant_test_temp_path("mcp-save-arguments")
     common.mkdirp(ctx.project)
-    settings.path = function() return ctx.project .. "/mcp.json" end
     test.equal(settings.save("synthetic", { command = "example-mcp-server", args = { "original" } }), true)
     local saved, problem = settings.save("synthetic", { command = "example-mcp-server", args = { "original", "--headless" } })
     test.equal(saved, true, problem)
     local definitions = settings.load()
     test.equal(#definitions.synthetic.spec.args, 2)
     test.equal(definitions.synthetic.spec.args[2], "--headless")
-    test.equal(system.get_file_info(settings.path() .. ".tmp"), nil)
+    test.equal(ctx.stored.servers.synthetic.args[2], "--headless")
+    test.equal(system.get_file_info(ctx.project .. "/mcp.json"), nil)
   end)
 
-  test.it("rejects a rename hook that reports success without replacing the config", function(ctx)
+  test.it("reports project storage failures without writing a temporary file", function(ctx)
     ctx.project = assistant_test_temp_path("mcp-false-save")
     common.mkdirp(ctx.project)
-    settings.path = function() return ctx.project .. "/mcp.json" end
-    test.equal(settings.save("synthetic", { command = "original-server" }), true)
-    os.rename = function() return true end
-    local saved, err = settings.save("synthetic", { command = "changed-server" })
+    test.equal(settings.save("synthetic", { command = "original-server" }, ctx.project), true)
+    storage.save = function() return false end
+    local saved, err = settings.save("synthetic", { command = "changed-server" }, ctx.project)
     test.equal(saved, false)
-    test.ok(err:find("not replaced", 1, true))
-    test.ok(system.get_file_info(settings.path() .. ".tmp"))
-    test.equal(settings.load().synthetic.spec.command, "original-server")
+    test.ok(err:find("editor storage", 1, true))
+    test.equal(system.get_file_info(ctx.project .. "/.pragtical/assistant/mcp.lua.tmp"), nil)
+    test.equal(settings.load(ctx.project).synthetic.spec.command, "original-server")
   end)
 
   test.it("persists argument-list edits from the server dialog", function(ctx)
     ctx.project = assistant_test_temp_path("mcp-dialog-arguments")
     common.mkdirp(ctx.project)
-    settings.path = function() return ctx.project .. "/mcp.json" end
     test.equal(settings.save("synthetic", { command = "example-mcp-server", args = { "original" } }), true)
     local entry = settings.load().synthetic
     ctx.dialog = require("plugins.assistant.ui.mcpserverdialog")(ctx.project, entry)
@@ -336,7 +420,6 @@ test.describe("MCP client", function()
     end
     ctx.project = assistant_test_temp_path("mcp-deadlines")
     common.mkdirp(ctx.project)
-    settings.path = function() return ctx.project .. "/mcp.json" end
     for _, spec in ipairs({ { command = "synthetic" }, { url = "https://example.com/mcp" } }) do
       test.equal(settings.save("synthetic", spec), true)
       ctx.dialog = require("plugins.assistant.ui.mcpserverdialog")(ctx.project, settings.load().synthetic)

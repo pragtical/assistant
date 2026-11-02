@@ -1,6 +1,7 @@
 local core = require "core"
 local common = require "core.common"
 local json = require "core.json"
+local storage = require "core.storage"
 local runtime = require "plugins.assistant.web.runtime"
 local setup = { stage = "Not checked", detail = "", busy = false, ready = false, downloaded = 0 }
 setup.manifest_url = "https://github.com/pragtical/assistant/releases/download/browser-v1.0.0/manifest.json"
@@ -206,14 +207,9 @@ function setup.install()
       if browser.is_busy() then error("A browser search started during installation. Finish it before retrying setup.") end
       browser.stop()
       while not browser.is_stopped() do yield_check() end
-      local active = root .. PATHSEP .. "active.json"
-      local temporary = active .. ".new"
-      local file = assert(io.open(temporary, "wb")); assert(file:write(json.encode({ version = version }))); file:close()
-      local old = io.open(active, "rb")
-      if old then old:close(); assert(os.rename(active, active .. ".old")) end
-      local renamed, rename_err = os.rename(temporary, active)
-      if not renamed then os.rename(active .. ".old", active); error(rename_err) end
-      os.remove(active .. ".old")
+      if not storage.save("assistant", "browser-runtime", { version = version }) then
+        error("Could not save managed browser activation to editor storage")
+      end
       require("core.config").plugins.assistant.web_browser_node = ""
       destination = nil
       setup.ready = true
@@ -238,7 +234,7 @@ function setup.remove()
       local ok, err = common.rm(directory, true)
       if not ok then error(err) end
     end
-    os.remove(runtime.directory() .. PATHSEP .. "active.json")
+    storage.clear("assistant", "browser-runtime")
     changed("Removed", "Managed runtime removed. Dedicated verification profiles and the selected web provider were retained. Repair browser dependencies or select HTTP explicitly to change transport.")
   end)
 end

@@ -1,6 +1,6 @@
 local common = require "core.common"
 local config = require "core.config"
-local json = require "core.json"
+local storage = require "core.storage"
 local runtime = {}
 local source = debug.getinfo(1, "S").source:sub(2)
 runtime.plugin_dir = common.dirname(common.dirname(system.absolute_path(source)))
@@ -28,10 +28,7 @@ function runtime.resolve()
   local helper = runtime.plugin_dir .. PATHSEP .. "browser-helper" .. PATHSEP .. "main.mjs"
   local env = {}
   if not node or node == "" then
-    local file = io.open(runtime.directory() .. PATHSEP .. "active.json", "rb")
-    if not file then file = io.open(runtime.directory() .. PATHSEP .. "active.json.old", "rb") end
-    local active = file and json.decode(file:read(4096))
-    if file then file:close() end
+    local active = storage.load("assistant", "browser-runtime")
     if type(active) == "table" and type(active.version) == "string"
       and active.version:match("^%d[%w._-]*$") and not active.version:find("..", 1, true)
     then

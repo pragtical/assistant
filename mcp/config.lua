@@ -1,6 +1,7 @@
 local common = require "core.common"
 local config = require "core.config"
 local json = require "core.json"
+local storage = require "core.storage"
 local jsonutil = require "plugins.assistant.jsonutil"
 
 local M = { defaults = { timeout = 120, connection_timeout = 30,
@@ -10,20 +11,19 @@ local fields = { enabled = true, transport = true, command = true, args = true,
   timeout = true, connection_timeout = true, max_timeout = true,
   reset_timeout_on_progress = true, approval = true }
 
-local function read(path)
-  local file = io.open(path, "rb")
-  if not file then return { version = 1, servers = {} } end
-  local text = file:read(1048577); file:close()
-  if #text > 1048576 then return nil, "MCP configuration exceeds 1 MB" end
-  local ok, value = pcall(json.decode, text)
-  if not ok or type(value) ~= "table" or value.version ~= 1 or type(value.servers) ~= "table" then
+local function document(value)
+  if type(value) ~= "table" or value.version ~= 1 or type(value.servers) ~= "table" then
     return nil, "Invalid MCP configuration (expected version 1 and servers object)"
   end
   return value
 end
 
-function M.path(project)
-  return project and project .. "/.pragtical/assistant/mcp.json" or USERDIR .. "/assistant/mcp.json"
+local function read(project)
+  local ok, value, err = pcall(storage.load, "assistant", project and "mcp.lua" or "mcp",
+    project and (project .. "/.pragtical") or nil)
+  if not ok or err then return nil, "Could not load MCP settings from editor storage" end
+  if value == nil then return { version = 1, servers = {} } end
+  return document(value)
 end
 
 local function strings(map)
@@ -109,11 +109,11 @@ function M.load(project)
     end
   end
   local conf = config.plugins.assistant or {}
-  local user, err = read(M.path())
+  local user, err = read()
   if user then merge(user.servers, "user") else errors[#errors + 1] = err end
   merge(conf.mcp and conf.mcp.servers, "settings")
   if project then
-    local data, problem = read(M.path(project))
+    local data, problem = read(project)
     if data then merge(data.servers, "project") else errors[#errors + 1] = problem end
   end
   return result, errors
@@ -122,35 +122,12 @@ end
 function M.save(id, spec, project)
   if type(id) ~= "string" or not id:match("^[%w_-]+$") then return false, "Invalid MCP server ID" end
   if spec then local valid, err = M.validate(id, spec); if not valid then return false, err end; spec = valid end
-  local path = M.path(project)
-  local data, err = read(path)
+  local data, err = read(project)
   if not data then return false, err end
   data.servers[id] = spec
-  local payload = jsonutil.encode(data, { literal_strings = true })
-  common.mkdirp(path:match("^(.*)/"))
-  local file, problem = io.open(path .. ".tmp", "wb")
-  if not file then return false, problem end
-  local ok, write_error = file:write(payload)
-  local closed = file:close()
-  if not ok or not closed then os.remove(path .. ".tmp"); return false, write_error or "Could not save MCP settings" end
-  local renamed, rename_error = os.rename(path .. ".tmp", path)
-  if not renamed and PLATFORM == "Windows" and system.get_file_info(path) then
-    local backed_up = os.rename(path, path .. ".backup")
-    if backed_up then
-      renamed, rename_error = os.rename(path .. ".tmp", path)
-      if renamed then os.remove(path .. ".backup") else os.rename(path .. ".backup", path) end
-    end
-  end
-  if not renamed then os.remove(path .. ".tmp"); return false, rename_error end
-  -- Plugins may wrap os.rename; success must mean the replacement happened.
-  if system.get_file_info(path .. ".tmp") then
-    return false, "MCP configuration was not replaced; edits remain in the temporary file"
-  end
-  local saved = io.open(path, "rb")
-  if not saved then return false, "Could not verify the saved MCP configuration" end
-  local contents = saved:read(#payload + 1)
-  saved:close()
-  if contents ~= payload then return false, "Saved MCP configuration does not match the requested changes" end
+  local ok, saved = pcall(storage.save, "assistant", project and "mcp.lua" or "mcp", data,
+    project and (project .. "/.pragtical") or nil)
+  if not ok or saved ~= true then return false, "Could not save MCP settings to editor storage" end
   return true
 end
 

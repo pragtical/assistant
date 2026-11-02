@@ -6,6 +6,8 @@ Pragtical Assistant brings AI-assisted coding conversations into the editor,
 with project context, guarded tools, and local conversation history.
 
 Requires Pragtical 3.14.0 or newer with its bundled Widget library.
+This development checkout also requires the project-aware `core.storage` from
+the upcoming 3.15.0 release; install that updated core module when using 3.14.
 
 ## Features
 
@@ -37,6 +39,7 @@ Conversations include project instructions from `AGENTS.md`, project-local
 memories, and current environment information. Saved conversations and memories
 are stored under `.pragtical/assistant/sessions/` and
 `.pragtical/assistant/memories/` respectively.
+Sessions, memories, and their indexes use `core.storage`; raw logs remain JSONL.
 
 HTTP conversations pick up edits or removal of `AGENTS.md` as hidden instruction
 updates without rewriting earlier messages. Unchanged instructions are not
@@ -142,8 +145,9 @@ Commands are resolved using the editor's PATH, which may differ from a login
 terminal when Pragtical is launched from the desktop. Use an absolute executable
 path for servers installed outside that PATH.
 
-Managed user definitions are saved in `USERDIR/assistant/mcp.json`. Project
-definitions use `.pragtical/assistant/mcp.json`; the manager offers a scope
+Managed user definitions use Pragtical's `core.storage` (`assistant` namespace,
+`mcp` key). Project definitions use the same API with project storage and key
+`mcp.lua`, producing `.pragtical/assistant/mcp.lua`. The manager offers a scope
 selector. Lua settings can also supply `config.plugins.assistant.mcp.servers`.
 Conflicting names are reported instead of silently replacing user definitions.
 Disable all host-managed MCP tools with `config.plugins.assistant.mcp.enabled`.

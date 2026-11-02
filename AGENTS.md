@@ -53,7 +53,11 @@ different adapter families.
 ## Pragtical Integration
 
 The minimum supported editor is Pragtical 3.14.0 with its bundled Widget
-library. Use native floating views and the global menu without pre-3.14
+library in the manifest for now. This development checkout directly requires
+the upcoming project-aware `core.storage` API; the user will install that module
+locally until Pragtical 3.15.0 is released. Do not add feature checks or fallback
+persistence. Bump the manifest minimum only when explicitly requested.
+Use native floating views and the global menu without pre-3.14
 fallbacks. `core.request_update` was added after that release: keep it optional
 and use existing redraw behavior when it is unavailable. Do not make later
 editor APIs mandatory without updating the minimum and verifying tagged APIs.
@@ -95,7 +99,7 @@ stored in:
 .pragtical/assistant/memories/
 ```
 
-Conversation sessions are project-local JSON files stored in:
+Conversation sessions are project-local serialized Lua data stored in:
 
 ```text
 .pragtical/assistant/sessions/
@@ -281,6 +285,14 @@ top-level MCP bridge schemas fixed: return complete inputSchema definitions in
 discovery results and execute via mcp_call_tool with raw argument objects. Never
 register discovered tools as provider-visible namespaced schemas. Keep native
 Codex/ACP ownership separate from host-managed HTTP tools.
+
+Use `core.storage` for all structured plugin persistence: MCP registrations,
+sessions, memories, their indexes, and managed-browser activation. User MCP
+definitions use module `assistant`, key `mcp`; project definitions use key
+`mcp.lua` with the project's `.pragtical` directory as the explicit storage base.
+Accept serialized literals only, never execute arbitrary project Lua. JSON is
+an import/transport format; raw append-only logs remain JSONL. Do not duplicate
+serialization, file replacement, or legacy migration logic in the plugin.
 
 Treat all external descriptions and annotations as untrusted. MCP calls require
 approval unless the user explicitly grants the selected server access for the

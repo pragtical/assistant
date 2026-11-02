@@ -5,6 +5,7 @@ local config = require "core.config"
 local jsonutil = require "plugins.assistant.jsonutil"
 local Conversation = require "plugins.assistant.conversation"
 local Ollama = require "plugins.assistant.agent.ollama"
+local storage = require "core.storage"
 
 local root = assistant_test_temp_path("conversation")
 
@@ -71,6 +72,42 @@ test.describe("assistant conversation", function()
     test.not_nil(conversation.context_snapshot)
     test.not_nil(conversation.environment_context)
     test.equal(conversation.context_snapshot.fragments[1].id, "base")
+  end)
+
+  test.it("uses editor storage for sessions, memories, indexes and deletion", function()
+    local load, save, keys, clear = storage.load, storage.save, storage.keys, storage.clear
+    local calls = { load = 0, save = 0, keys = 0, clear = 0 }
+    storage.load = function(...) calls.load = calls.load + 1; return load(...) end
+    storage.save = function(...) calls.save = calls.save + 1; return save(...) end
+    storage.keys = function(...) calls.keys = calls.keys + 1; return keys(...) end
+    storage.clear = function(...) calls.clear = calls.clear + 1; return clear(...) end
+    local ok, err = pcall(function()
+      local memory = assert(Conversation.add_memory(root, "Synthetic", "Stored through core"))
+      local conversation = Conversation(Ollama(), root)
+      test.equal(conversation:save(), true)
+      test.not_nil(Conversation.load(conversation.id, root))
+      test.equal(#Conversation.list(root), 1)
+      test.equal(Conversation.delete_memory(root, memory.id), true)
+      test.equal(Conversation.delete(conversation.id, root), true)
+      for _, count in pairs(calls) do test.ok(count > 0) end
+      test.equal(calls.clear, 2)
+    end)
+    storage.load, storage.save, storage.keys, storage.clear = load, save, keys, clear
+    if not ok then error(err) end
+  end)
+
+  test.it("rejects executable session files and propagates failed storage writes", function()
+    mkdirp(Conversation.sessions_dir(root))
+    write(Conversation.session_path(root, "unsafe"), "return (function() while true do end end)()")
+    test.equal(Conversation.load("unsafe", root), nil)
+    local save = storage.save
+    storage.save = function() return false end
+    local ok, err = pcall(function()
+      test.equal(Conversation(Ollama(), root):save(), false)
+      test.equal(Conversation.add_memory(root, "Synthetic", "Not written"), nil)
+    end)
+    storage.save = save
+    if not ok then error(err) end
   end)
 
   test.it("updates memory content without changing its id", function()

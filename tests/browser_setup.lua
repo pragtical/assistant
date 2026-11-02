@@ -8,16 +8,12 @@ local http = require "core.http"
 local setup = require "plugins.assistant.web.setup"
 local runtime = require "plugins.assistant.web.runtime"
 local browser = require "plugins.assistant.web.browser"
+local storage = require "core.storage"
 
 test.describe("optional browser installer", function()
   local root, old_directory, old_request, old_start, old_provider, old_channel, mode, requests, commands
+  local old_load, old_save, old_clear, active
   local abc_hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-  local function write(name, text)
-    local file = assert(io.open(root .. PATHSEP .. name, "wb")); file:write(text); file:close()
-  end
-  local function read(name)
-    local file = assert(io.open(root .. PATHSEP .. name, "rb")); local text = file:read("*a"); file:close(); return text
-  end
   local function wait()
     local deadline = system.get_time() + 5
     while setup.busy and system.get_time() < deadline do coroutine.yield(0.01) end
@@ -32,6 +28,22 @@ test.describe("optional browser installer", function()
     old_channel = config.plugins.assistant.web_browser_channel
     config.plugins.assistant.web_browser_channel = "chromium"
     runtime.directory = function() return root end
+    old_load, old_save, old_clear = storage.load, storage.save, storage.clear
+    active = nil
+    storage.load = function(module, key)
+      test.equal(module, "assistant"); test.equal(key, "browser-runtime")
+      return active
+    end
+    storage.save = function(module, key, value)
+      test.equal(module, "assistant"); test.equal(key, "browser-runtime")
+      if mode == "storage_failure" then return false end
+      active = value
+      return true
+    end
+    storage.clear = function(module, key)
+      test.equal(module, "assistant"); test.equal(key, "browser-runtime")
+      active = nil
+    end
     setup.ready, setup.stage, setup.detail = false, "Not checked", ""
     requests, mode, commands = 0, "success", {}
     http.request = function(_, url, options)
@@ -73,6 +85,7 @@ test.describe("optional browser installer", function()
   test.after_each(function()
     if setup.busy then setup.cancel(); wait() end
     runtime.directory, http.request, process.start = old_directory, old_request, old_start
+    storage.load, storage.save, storage.clear = old_load, old_save, old_clear
     config.plugins.assistant.web_search_provider = old_provider
     config.plugins.assistant.web_browser_channel = old_channel
     common.rm(root, true)
@@ -83,7 +96,9 @@ test.describe("optional browser installer", function()
     test.equal(setup.stage, "Ready")
     test.equal(setup.ready, true)
     test.equal(requests, 3)
-    test.not_nil(json.decode(read("active.json")).version)
+    test.not_nil(active.version)
+    local command = runtime.resolve()
+    test.ok(command[1]:find(active.version, 1, true))
     test.equal(system.get_file_info(root .. PATHSEP .. "install.lock"), nil)
   end)
   test.it("checks the explicitly selected installed browser channel", function()
@@ -94,18 +109,18 @@ test.describe("optional browser installer", function()
     test.equal(commands[1][4], "--channel=chrome")
   end)
   test.it("keeps the prior installation active after a checksum failure", function()
-    write("active.json", '{"version":"previous"}')
+    active = { version = "previous" }
     mode = "checksum"
     setup.install(); wait()
     test.equal(setup.stage, "Failed")
-    test.equal(json.decode(read("active.json")).version, "previous")
+    test.equal(active.version, "previous")
     test.equal(system.get_file_info(root .. PATHSEP .. "install.lock"), nil)
   end)
   test.it("does not activate a bundle whose extraction fails", function()
     mode = "extract"
     setup.install(); wait()
     test.equal(setup.stage, "Failed")
-    test.equal(system.get_file_info(root .. PATHSEP .. "active.json"), nil)
+    test.equal(active, nil)
   end)
   test.it("cancels and cleans partial installation state without changing the selected provider", function()
     config.plugins.assistant.web_search_provider = "browser"
@@ -113,7 +128,7 @@ test.describe("optional browser installer", function()
     setup.install(); wait()
     test.equal(setup.stage, "Cancelled")
     test.equal(config.plugins.assistant.web_search_provider, "browser")
-    test.equal(system.get_file_info(root .. PATHSEP .. "active.json"), nil)
+    test.equal(active, nil)
     test.equal(system.get_file_info(root .. PATHSEP .. "install.lock"), nil)
   end)
   test.it("keeps HTTP selected when a setup operation is cancelled", function()
@@ -131,10 +146,20 @@ test.describe("optional browser installer", function()
     test.equal(config.plugins.assistant.web_search_provider, "browser")
   end)
   test.it("keeps the selected provider when managed dependencies are removed", function()
+    active = { version = "previous" }
     config.plugins.assistant.web_search_provider = "browser"
     setup.remove(); wait()
     test.equal(setup.stage, "Removed")
     test.equal(config.plugins.assistant.web_search_provider, "browser")
+    test.equal(active, nil)
+  end)
+  test.it("reports activation storage failure without selecting the new runtime", function()
+    active = { version = "previous" }
+    mode = "storage_failure"
+    setup.install(); wait()
+    test.equal(setup.stage, "Failed")
+    test.equal(setup.ready, false)
+    test.equal(active.version, "previous")
   end)
   test.it("refuses another installer without removing its lock", function()
     system.mkdir(root .. PATHSEP .. "install.lock")
