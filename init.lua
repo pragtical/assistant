@@ -1,4 +1,4 @@
--- mod-version: 3.11
+-- mod-version: 3.14
 local core = require "core"
 local common = require "core.common"
 local command = require "core.command"
@@ -1093,38 +1093,36 @@ command.add(PromptView.compact_predicate, {
   end
 })
 
-if core.menu_view then
-  core.menu_view:register({ "tools" }, {
-    {
-      id = "assistant",
-      text = "Assistant",
-      items = {
-        { id = "new", text = "New Conversation", command = "assistant:new-conversation" },
-        { id = "select-agent", text = "New Conversation With Agent...", command = "assistant:select-agent-new-conversation" },
-        { id = "resume", text = "Resume Conversation...", command = "assistant:resume-conversation" },
-        { id = "conversations", text = "Conversations", command = "assistant:list-conversations" },
-        core.menu_view.DIVIDER,
-        { id = "memories", text = "Memories", command = "assistant:list-memories" },
-        { id = "add-memory", text = "Add Memory...", command = "assistant:add-memory" },
-        core.menu_view.DIVIDER,
-        { id = "model", text = "Select Model...", command = "assistant-conversation:select-model" },
-        { id = "configure", text = "Configure Agent...", command = "assistant-conversation:configure-agent" },
-        { id = "session-settings", text = "Agent Session Settings...", command = "assistant-conversation:session-settings" },
-        { id = "agent-commands", text = "Agent Commands...", command = "assistant-conversation:agent-commands" },
-        { id = "provider-sessions", text = "Provider Sessions...", command = "assistant-conversation:provider-sessions" },
-        { id = "provider-queue", text = "Provider Queue...", command = "assistant-conversation:provider-queue" },
-        { id = "account-limits", text = "Account Limits...", command = "assistant-conversation:account-limits" },
-        { id = "save", text = "Save Conversation", command = "assistant-conversation:save" },
-        { id = "rename", text = "Rename Conversation...", command = "assistant-conversation:rename" },
-        { id = "compact", text = "Compact Conversation", command = "assistant-conversation:compact" },
-        { id = "cancel", text = "Cancel Response", command = "assistant-conversation:cancel" },
-        core.menu_view.DIVIDER,
-        { id = "configure-assistant", text = "Configure Assistant...", command = "assistant:configure" },
-        { id = "browser-search-setup", text = "Browser Search Setup...", command = "assistant:browser-search-setup" }
-      }
+core.menu_view:register({ "tools" }, {
+  {
+    id = "assistant",
+    text = "Assistant",
+    items = {
+      { id = "new", text = "New Conversation", command = "assistant:new-conversation" },
+      { id = "select-agent", text = "New Conversation With Agent...", command = "assistant:select-agent-new-conversation" },
+      { id = "resume", text = "Resume Conversation...", command = "assistant:resume-conversation" },
+      { id = "conversations", text = "Conversations", command = "assistant:list-conversations" },
+      core.menu_view.DIVIDER,
+      { id = "memories", text = "Memories", command = "assistant:list-memories" },
+      { id = "add-memory", text = "Add Memory...", command = "assistant:add-memory" },
+      core.menu_view.DIVIDER,
+      { id = "model", text = "Select Model...", command = "assistant-conversation:select-model" },
+      { id = "configure", text = "Configure Agent...", command = "assistant-conversation:configure-agent" },
+      { id = "session-settings", text = "Agent Session Settings...", command = "assistant-conversation:session-settings" },
+      { id = "agent-commands", text = "Agent Commands...", command = "assistant-conversation:agent-commands" },
+      { id = "provider-sessions", text = "Provider Sessions...", command = "assistant-conversation:provider-sessions" },
+      { id = "provider-queue", text = "Provider Queue...", command = "assistant-conversation:provider-queue" },
+      { id = "account-limits", text = "Account Limits...", command = "assistant-conversation:account-limits" },
+      { id = "save", text = "Save Conversation", command = "assistant-conversation:save" },
+      { id = "rename", text = "Rename Conversation...", command = "assistant-conversation:rename" },
+      { id = "compact", text = "Compact Conversation", command = "assistant-conversation:compact" },
+      { id = "cancel", text = "Cancel Response", command = "assistant-conversation:cancel" },
+      core.menu_view.DIVIDER,
+      { id = "configure-assistant", text = "Configure Assistant...", command = "assistant:configure" },
+      { id = "browser-search-setup", text = "Browser Search Setup...", command = "assistant:browser-search-setup" }
     }
-  }, "assistant")
-end
+  }
+}, "assistant")
 
 keymap.add {
   ["ctrl+alt+a"] = "assistant:new-conversation",

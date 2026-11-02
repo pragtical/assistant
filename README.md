@@ -5,6 +5,8 @@
 Pragtical Assistant brings AI-assisted coding conversations into the editor,
 with project context, guarded tools, and local conversation history.
 
+Requires Pragtical 3.14.0 or newer with its bundled Widget library.
+
 ## Features
 
 - Markdown conversations and a Markdown-highlighted prompt editor.
@@ -223,8 +225,8 @@ results before retrying an interrupted operation.
 ## Commands And Keymaps
 
 Commands are available through Pragtical's command palette. Many also appear in
-Tools > Assistant when the editor supports that menu. Provider-specific commands
-depend on the active backend and its capabilities.
+Tools > Assistant. Provider-specific commands depend on the active backend and
+its capabilities.
 
 ### Main Commands
 

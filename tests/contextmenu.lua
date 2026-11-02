@@ -5,7 +5,6 @@ local config = require "core.config"
 local RootView = require "core.rootview"
 local DocView = require "core.docview"
 local Doc = require "core.doc"
-local View = require "core.view"
 local Conversation = require "plugins.assistant.conversation"
 local Ollama = require "plugins.assistant.agent.ollama"
 local PromptView = require "plugins.assistant.promptview"
@@ -52,7 +51,6 @@ test.describe("Assistant floating transcript menus", function()
   for _, Class in ipairs { ConversationsList, MemoriesList } do
     test.test(Class == ConversationsList and "conversation list menu updates and draws once"
       or "memory list menu updates and draws once", function(context)
-      if not View.set_floating then test.skip_now("requires floating views") end
       local view = Class("/tmp/pragtical-assistant-floating-project")
       core.root_view.root_node:add_view(view)
       core.root_view:update()
@@ -78,7 +76,6 @@ test.describe("Assistant floating transcript menus", function()
 
   for _, raw in ipairs { false, true } do
     test.test((raw and "raw" or "rendered") .. " transcript menu updates and draws once", function(context)
-      if not View.set_floating then test.skip_now("requires floating view registry") end
       local view = context.view
       view.transcript_mode = raw and "raw" or "rendered"
       core.set_active_view(view:get_transcript_view())
@@ -102,7 +99,6 @@ test.describe("Assistant floating transcript menus", function()
   end
 
   test.test("right click opens at the transcript and clicking its action works", function(context)
-    if not View.set_floating then test.skip_now("requires floating views") end
     local view = context.view
     local performed = 0
     command.add(nil, { ["assistant-floating-test:action"] = function() performed = performed + 1 end })

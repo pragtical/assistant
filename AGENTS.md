@@ -52,6 +52,12 @@ different adapter families.
 
 ## Pragtical Integration
 
+The minimum supported editor is Pragtical 3.14.0 with its bundled Widget
+library. Use native floating views and the global menu without pre-3.14
+fallbacks. `core.request_update` was added after that release: keep it optional
+and use existing redraw behavior when it is unavailable. Do not make later
+editor APIs mandatory without updating the minimum and verifying tagged APIs.
+
 Use Pragtical APIs instead of ad hoc UI or networking:
 
 - Use `core.http.request` and `core.http.sse` for HTTP calls.

@@ -12,7 +12,6 @@ local MessageBox = require "widget.messagebox"
 local SelectBox = require "widget.selectbox"
 local Doc = require "core.doc"
 local DocView = require "core.docview"
-local View = require "core.view"
 local MarkdownView = require "core.markdownview"
 local Conversation = require "plugins.assistant.conversation"
 local Backend = require "plugins.assistant.backend"
@@ -2816,10 +2815,6 @@ function PromptView:update()
   end
   self.prompt:update()
   self.mode_select:update()
-  if not View.set_floating then
-    PromptView.transcript_menu:update()
-    PromptView.raw_transcript_menu:update()
-  end
 end
 
 ---Draw the view contents.
@@ -2827,10 +2822,6 @@ function PromptView:draw()
   if PromptView.super.draw(self) then
     self:get_transcript_view():draw()
     self.prompt:draw()
-    if not View.set_floating then
-      PromptView.transcript_menu:draw()
-      PromptView.raw_transcript_menu:draw()
-    end
   end
 end
 
@@ -2850,12 +2841,6 @@ end
 function PromptView:on_mouse_pressed(button, x, y, clicks)
   if self.request_panel:is_visible() and self.request_panel:mouse_on_top(x, y) then
     return PromptView.super.on_mouse_pressed(self, button, x, y, clicks)
-  end
-  if not View.set_floating and PromptView.transcript_menu.show_context_menu then
-    return PromptView.transcript_menu:on_mouse_pressed(button, x, y, clicks)
-  end
-  if not View.set_floating and PromptView.raw_transcript_menu.show_context_menu then
-    return PromptView.raw_transcript_menu:on_mouse_pressed(button, x, y, clicks)
   end
   if self.mode_select:is_visible() and self.mode_select:mouse_on_top(x, y) then
     return PromptView.super.on_mouse_pressed(self, button, x, y, clicks)
@@ -2898,10 +2883,6 @@ end
 
 ---Handle on mouse moved.
 function PromptView:on_mouse_moved(x, y, dx, dy)
-  if not View.set_floating then
-    if PromptView.transcript_menu:on_mouse_moved(x, y) then return true end
-    if PromptView.raw_transcript_menu:on_mouse_moved(x, y) then return true end
-  end
   local transcript_view = self:get_transcript_view()
   local processed = PromptView.super.on_mouse_moved(self, x, y, dx, dy)
   if contains(self.prompt, x, y) or self.prompt:scrollbar_dragging() then
