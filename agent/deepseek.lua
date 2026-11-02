@@ -88,7 +88,6 @@ function DeepSeek:new(options)
   options.api_key_env = options.api_key_env or "DEEPSEEK_API_KEY"
   options.default_reasoning_effort = options.default_reasoning_effort or DEFAULT_REASONING_EFFORT
   options.strict_tools = options.strict_tools == true
-  options.compact_implementation_tools = options.compact_implementation_tools ~= false
   options.model_metadata = common.merge({
     preferred_timeout_ms = 300000,
     context_window = 1048576,

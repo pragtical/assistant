@@ -384,14 +384,6 @@ local function request_audit_summary(entries)
         tostring(audit.local_compaction.summary_bytes or "")
       ))
     end
-    table.insert(lines, string.format(
-      "- compact_tool_history: %s",
-      tostring(audit.compact_tool_history == true)
-    ))
-    table.insert(lines, string.format(
-      "- compact_tool_results: %s",
-      tostring(audit.compact_tool_results == true)
-    ))
 
     if type(audit.tool_result_counts) == "table" then
       local counts = {}
@@ -863,12 +855,6 @@ core.add_thread(function()
     config.plugins.assistant.log_raw_messages = true
     config.plugins.assistant.log_protocol = true
     config.plugins.assistant.verbose_tool_calling = true
-    if rawget(_G, "ASSISTANT_LIVE_HTTP_COMPACT_TOOL_HISTORY") ~= nil then
-      config.plugins.assistant.compact_tool_history = rawget(_G, "ASSISTANT_LIVE_HTTP_COMPACT_TOOL_HISTORY") == true
-    end
-    if rawget(_G, "ASSISTANT_LIVE_HTTP_COMPACT_TOOL_RESULTS") ~= nil then
-      config.plugins.assistant.compact_tool_results = rawget(_G, "ASSISTANT_LIVE_HTTP_COMPACT_TOOL_RESULTS") == true
-    end
 
     if not command.perform("assistant:new-conversation") then fail("assistant:new-conversation did not run") end
     view = wait_until("assistant prompt view", 10, find_prompt_view)

@@ -205,7 +205,7 @@ local function conversation_has_completed_plan(conversation)
   local messages = conversation and conversation.messages or {}
   for index = #messages, 1, -1 do
     local message = messages[index]
-    if message.role == "user" then break end
+    if message.role == "user" and not (message.meta and (message.meta.provider_only or message.meta.contextual)) then break end
     if message.role == "assistant" and contains_completed_plan(message.message) then
       return true
     end
@@ -462,17 +462,14 @@ end
 ---Add tool result.
 local function add_tool_result(agent, conversation, call, result, status)
   local provider_messages = agent.tool_result_provider_messages
-    and agent:tool_result_provider_messages(call, result, { compact = false })
-    or { agent:tool_result_provider_message(call, result, { compact = false }) }
-  local should_defer_compaction = status == "ok"
+    and agent:tool_result_provider_messages(call, result)
+    or { agent:tool_result_provider_message(call, result) }
   conversation:add("tool_result", agent:tool_result_display(call, result, status), {
     meta = {
       call = call,
       status = status,
       provider_message = provider_messages[1],
-      provider_messages = provider_messages,
-      deferred_tool_result_compaction = should_defer_compaction or nil,
-      deferred_tool_result = should_defer_compaction and result or nil
+      provider_messages = provider_messages
     }
   })
 end
@@ -498,28 +495,6 @@ local function denied_tool_result(agent, conversation, call)
     end
   end
   return "user denied tool execution"
-end
-
----Compact completed fresh tool results after the model has consumed them.
-local function compact_deferred_tool_results(agent, conversation)
-  if not (conversation and conversation.messages) then return end
-  for _, message in ipairs(conversation.messages) do
-    local meta = message.meta
-    if meta and meta.deferred_tool_result_compaction then
-      local call = meta.call
-      local result = meta.deferred_tool_result
-      local provider_messages = agent.tool_result_provider_messages
-        and agent:tool_result_provider_messages(call, result, {
-          compact = true,
-          include_images = false
-        })
-        or { agent:tool_result_provider_message(call, result, { compact = true }) }
-      meta.provider_message = provider_messages[1]
-      meta.provider_messages = provider_messages
-      meta.deferred_tool_result_compaction = nil
-      meta.deferred_tool_result = nil
-    end
-  end
 end
 
 ---Add activity.
@@ -744,6 +719,10 @@ local function add_tool_activity(agent, conversation, call, status, result)
   local compact = tool and tool.compact_activity_markdown
     and tool.compact_activity_markdown(call, status, result, activity_context)
     or nil
+  if not tool and tostring(name):match("^mcp__") then
+    compact = require("plugins.assistant.mcp.activity").render(call, status, result)
+    verbose = compact
+  end
   upsert_activity(conversation, verbose, "tool:" .. tostring(name) .. ":" .. tostring(id), compact)
 end
 
@@ -1160,8 +1139,6 @@ local function request_audit_payload(agent, conversation, payload, round)
     model = payload and payload.model or agent and agent.model,
     conversation_id = conversation and conversation.id,
     status = conversation and conversation.status,
-    compact_tool_history = config.plugins.assistant.compact_tool_history == true,
-    compact_tool_results = config.plugins.assistant.compact_tool_results == true,
     local_compaction = conversation and conversation.local_compaction and {
       message_count = conversation.local_compaction.message_count,
       summary_bytes = #(conversation.local_compaction.summary or "")
@@ -1512,9 +1489,8 @@ function HttpBackend:send(agent, conversation, callback)
   local tool_call_counts = {}
   local tool_result_cache = {}
 
-  ---Compact deferred tool results after a model continuation has completed.
-  local function compact_after_done()
-    compact_deferred_tool_results(agent, conversation)
+  ---Save the completed conversation without rewriting provider history.
+  local function save_after_done()
     if conversation and conversation.save then conversation:save() end
   end
 
@@ -1567,7 +1543,7 @@ function HttpBackend:send(agent, conversation, callback)
       usage = final_usage
     }, finish_meta or {})
     callback(true, nil, text or "", meta)
-    compact_after_done()
+    save_after_done()
     if auto_implement_plan then
       callback(true, nil, nil, {
         event = "implement_plan_request",
@@ -1846,8 +1822,7 @@ function HttpBackend:send(agent, conversation, callback)
         self:resolve_tool_call(agent, conversation, { id = call.id or call.call_id or tostring(index) }, "allow", notify_activity_update)
         return
       end
-      if conversation.tool_approved
-        and conversation:tool_approved(assistant_tools.approval_key(resolved_name))
+      if assistant_tools.session_approval(agent, conversation, call)
       then
         self:resolve_tool_call(agent, conversation, { id = call.id or call.call_id or tostring(index) }, "allow", notify_activity_update)
         return
@@ -1870,11 +1845,12 @@ function HttpBackend:send(agent, conversation, callback)
             description = "Run this command and auto-approve later `exec_command` calls in this conversation."
           })
         end
-      else
+      elseif (agent.tools[resolved_name] or {}).allow_session_approval ~= false then
         table.insert(request_options, {
           label = "Allow for session",
           decision = "allow_session",
-          description = "Run this tool call and auto-approve later `" .. tostring(resolved_name) .. "` calls in this conversation."
+          description = (agent.tools[resolved_name] or {}).session_approval_description
+            or "Run this tool call and auto-approve later `" .. tostring(resolved_name) .. "` calls in this conversation."
         })
       end
       table.insert(request_options, {
@@ -2108,7 +2084,7 @@ function HttpBackend:send(agent, conversation, callback)
           elseif has_streamed_tool_calls and final_is_completed_plan then
             local calls = finalize_stream_tool_calls(streamed_tool_calls)
             if calls_include_tool(agent, calls, "implement_plan") then
-              compact_after_done()
+              save_after_done()
               chunks = {}
               attach_reasoning_content_to_calls(agent, calls, reasoning_text)
               request_tool_approval(calls, round or 0, true)
@@ -2122,13 +2098,13 @@ function HttpBackend:send(agent, conversation, callback)
               })
             end
           elseif has_streamed_tool_calls and not plan_completed then
-            compact_after_done()
+            save_after_done()
             chunks = {}
             local calls = finalize_stream_tool_calls(streamed_tool_calls)
             attach_reasoning_content_to_calls(agent, calls, reasoning_text)
             request_tool_approval(calls, round or 0, true)
           elseif text_tool_calls and #text_tool_calls > 0 and not final_should_auto_implement then
-            compact_after_done()
+            save_after_done()
             chunks = {}
             partial_text = ""
             attach_reasoning_content_to_calls(agent, text_tool_calls, reasoning_text)
@@ -2218,7 +2194,7 @@ function HttpBackend:send(agent, conversation, callback)
             and contains_completed_plan(response_text)
           if tool_calls and #tool_calls > 0 and response_is_completed_plan then
             if calls_include_tool(agent, tool_calls, "implement_plan") then
-              compact_after_done()
+              save_after_done()
               attach_reasoning_content_to_calls(agent, tool_calls, reasoning_content)
               request_tool_approval(tool_calls, round, false)
             else
@@ -2228,7 +2204,7 @@ function HttpBackend:send(agent, conversation, callback)
               })
             end
           elseif tool_calls and #tool_calls > 0 then
-            compact_after_done()
+            save_after_done()
             attach_reasoning_content_to_calls(agent, tool_calls, reasoning_content)
             request_tool_approval(tool_calls, round, false)
           else
@@ -2292,7 +2268,7 @@ function HttpBackend:resolve_tool_call(agent, conversation, request, decision, c
   elseif decision == "allow_session"
     and conversation.approve_tool
   then
-    conversation:approve_tool(assistant_tools.approval_key(call.name))
+    assistant_tools.session_approval(agent, conversation, call, true)
   end
 
   conversation:set_status("calling tool", { autosave = false })

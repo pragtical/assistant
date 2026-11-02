@@ -826,6 +826,9 @@ test.describe("assistant Anthropic backend", function()
     conversation:add("assistant", "<proposed_plan>\n# Plan\nBuild later.\n</proposed_plan>", {
       autosave = false
     })
+    conversation:add("user", "Project instruction update", {
+      autosave = false, meta = { provider_only = true, contextual = true, instruction_context = "project" }
+    })
     local backend = AnthropicBackend()
     local asked = false
     local done = false

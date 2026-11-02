@@ -15,7 +15,6 @@ function Lms:new(options)
   options.base_url = options.base_url or "http://127.0.0.1:1234"
   options.endpoint = options.endpoint or "/v1/chat/completions"
   options.model = options.model or "local-model"
-  options.compact_implementation_tools = options.compact_implementation_tools ~= false
   options.model_metadata = common.merge({
     preferred_timeout_ms = 1800000,
     context_window = 16384,

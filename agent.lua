@@ -4,7 +4,6 @@ local config = require "core.config"
 local json = require "core.json"
 local jsonutil = require "plugins.assistant.jsonutil"
 local history_normalizer = require "plugins.assistant.history_normalizer"
-local Tool = require "plugins.assistant.tool"
 local tool_context = require "plugins.assistant.tool_context"
 local tool_router = require "plugins.assistant.tool_router"
 local Object = require "core.object"
@@ -31,7 +30,6 @@ local unpack = table.unpack or unpack
 ---@field stream boolean Whether streaming responses are enabled.
 ---@field capabilities table<string, boolean>
 ---@field collaboration_modes table[]|nil
----@field compact_implementation_tools boolean
 ---@field tools table<string, assistant.Tool.registration>
 ---@field options table<string, any>
 ---@field model_metadata table<string, any>
@@ -99,7 +97,6 @@ function Agent:new(options)
     require_assistant_reasoning_content = false
   }, options.capabilities or {})
   self.collaboration_modes = options.collaboration_modes
-  self.compact_implementation_tools = options.compact_implementation_tools == true
   self.tools = {}
   self._loading = false
   self.options = common.merge({
@@ -201,16 +198,6 @@ function Agent:normalize_collaboration_mode(mode)
   return mode
 end
 
----Handle clone table.
-local function clone_table(value)
-  if type(value) ~= "table" then return value end
-  local copy = {}
-  for key, item in pairs(value) do
-    copy[key] = clone_table(item)
-  end
-  return copy
-end
-
 ---Return whether hash text is available.
 local function hash_text(text)
   text = tostring(text or "")
@@ -219,368 +206,6 @@ local function hash_text(text)
     hash = (hash * 16777619 + text:byte(i)) % 4294967296
   end
   return string.format("%08x", hash)
-end
-
----Handle tool call has omitted arguments.
-local function tool_call_has_omitted_arguments(call)
-  local fn = type(call) == "table" and type(call["function"]) == "table" and call["function"] or nil
-  if not fn or type(fn.arguments) ~= "string" then return false end
-  local ok, decoded = pcall(json.decode, fn.arguments)
-  if not ok or type(decoded) ~= "table" then return false end
-  return history_normalizer.contains_omitted_tool_argument(decoded)
-end
-
----Handle omit omitted tool calls.
-local function omit_omitted_tool_calls(message)
-  if type(message) ~= "table" or message.role ~= "assistant" or type(message.tool_calls) ~= "table" then
-    return message
-  end
-  local omitted_ids = {}
-  for _, call in ipairs(message.tool_calls) do
-    if tool_call_has_omitted_arguments(call) then
-      local id = tostring(call.id or "")
-      if id ~= "" then omitted_ids[id] = true end
-    end
-  end
-  if not next(omitted_ids) then return message end
-  return {
-    omitted_tool_call_ids = omitted_ids,
-    omit_provider_message = true
-  }
-end
-
----Return provider tool call id.
----@param call table
----@return string
-local function provider_tool_call_id(call)
-  return tostring(type(call) == "table" and (call.id or call.call_id) or "")
-end
-
----Return provider tool call name.
----@param call table
----@return string|nil
-local function provider_tool_call_name(call)
-  if type(call) ~= "table" then return nil end
-  local fn = type(call["function"]) == "table" and call["function"] or nil
-  return fn and fn.name or call.name
-end
-
----Remove completed tool calls from an assistant provider message.
----@param message table
----@param completed_ids table<string, boolean>
----@return table|nil
-local function remove_completed_tool_calls(message, completed_ids)
-  if type(message) ~= "table" or type(message.tool_calls) ~= "table" then return message end
-  local remaining = {}
-  for _, call in ipairs(message.tool_calls) do
-    local id = provider_tool_call_id(call)
-    if id == "" or not completed_ids[id] then
-      table.insert(remaining, clone_table(call))
-    end
-  end
-  local content = message.content
-  if #remaining == 0 and (content == nil or content == "") then return nil end
-  local copy = clone_table(message)
-  if #remaining > 0 then
-    copy.tool_calls = remaining
-  else
-    copy.tool_calls = nil
-  end
-  return copy
-end
-
----Handle trailing tool exchange indexes.
-local function trailing_tool_exchange_indexes(messages)
-  local preserve = {}
-  if type(messages) ~= "table" or #messages == 0 then return preserve end
-
-  local last = messages[#messages]
-  if type(last) == "table" and type(last.tool_calls) == "table" then
-    preserve[#messages] = true
-    return preserve
-  end
-
-  local index = #messages
-  while index >= 1 do
-    local message = messages[index]
-    if type(message) == "table" and message.role == "tool" then
-      preserve[index] = true
-      index = index - 1
-    else
-      break
-    end
-  end
-
-  local tool_call_message = messages[index]
-  if type(tool_call_message) == "table" and type(tool_call_message.tool_calls) == "table" then
-    preserve[index] = true
-    return preserve
-  end
-
-  return {}
-end
-
----Handle unresolved tool call indexes.
-local function unresolved_tool_call_indexes(messages)
-  local tool_results = {}
-  if type(messages) ~= "table" then return {} end
-
-  for _, message in ipairs(messages) do
-    if type(message) == "table" and message.role == "tool" then
-      local id = tostring(message.tool_call_id or "")
-      if id ~= "" then tool_results[id] = true end
-    end
-  end
-
-  local preserve = {}
-  for index, message in ipairs(messages) do
-    if type(message) == "table" and type(message.tool_calls) == "table" then
-      for _, call in ipairs(message.tool_calls) do
-        local id = tostring(type(call) == "table" and call.id or "")
-        if id ~= "" and not tool_results[id] then
-          preserve[index] = true
-          break
-        end
-      end
-    end
-  end
-  return preserve
-end
-
----Handle unprocessed tool result indexes.
-local function unprocessed_tool_result_indexes(messages)
-  local preserve = {}
-  if type(messages) ~= "table" then return preserve end
-
-  local tool_call_indexes = {}
-  for index, message in ipairs(messages) do
-    if type(message) == "table" and type(message.tool_calls) == "table" then
-      for _, call in ipairs(message.tool_calls) do
-        local id = tostring(type(call) == "table" and call.id or "")
-        if id ~= "" then tool_call_indexes[id] = index end
-      end
-    end
-  end
-
-  local has_later_assistant = false
-  for index = #messages, 1, -1 do
-    local message = messages[index]
-    if type(message) == "table" and message.role == "assistant" then
-      has_later_assistant = true
-    elseif type(message) == "table" and message.role == "tool" and not has_later_assistant then
-      preserve[index] = true
-      local call_index = tool_call_indexes[tostring(message.tool_call_id or "")]
-      if call_index then preserve[call_index] = true end
-    end
-  end
-
-  return preserve
-end
-
----Resolve a registered tool for a provider call.
----@param call table
----@return assistant.Tool.registration|nil tool
-function Agent:tool_for_provider_call(call)
-  local name = self:resolve_tool_name(provider_tool_call_name(call))
-  local tool = self.tools[name or ""]
-  if tool then return tool end
-  if name == "apply_patch" then
-    local ok, applypatch = pcall(require, "plugins.assistant.tool.applypatch")
-    if ok and type(applypatch) == "table" then
-      return {
-        name = "apply_patch",
-        compact_provider_call = function(provider_call, compact_context)
-          return Tool.compact_provider_call({ name = "apply_patch" }, provider_call, compact_context)
-        end,
-        result_is_successful = applypatch.result_is_successful,
-        compact_history = applypatch.compact_history
-      }
-    end
-  end
-  return nil
-end
-
----Compact one provider tool call through its registered tool.
----@param call table
----@param compact_context table
----@return table call
-function Agent:compact_provider_call(call, compact_context)
-  local tool = self:tool_for_provider_call(call)
-  if tool and tool.compact_provider_call then
-    local ok, compacted = pcall(tool.compact_provider_call, call, compact_context)
-    if ok and type(compacted) == "table" then return compacted end
-  end
-  return Tool.compact_provider_call(tool or {}, call, compact_context)
-end
-
----Compact one provider message through registered tools.
----@param message table
----@param compact_context table
----@return table message
-function Agent:compact_provider_message(message, compact_context)
-  if type(message) ~= "table" then return message end
-  local copy = Tool.clone_table(message)
-  if type(copy.tool_calls) == "table" then
-    for index, call in ipairs(copy.tool_calls) do
-      copy.tool_calls[index] = self:compact_provider_call(call, compact_context)
-    end
-  end
-  if copy.type == "function_call" then
-    copy = self:compact_provider_call(copy, compact_context)
-  end
-  if copy.role == "tool" and type(copy.content) == "string" then
-    copy.content = Tool.compact_long_text(copy.content)
-  end
-  if copy.type == "function_call_output" and type(copy.output) == "string" then
-    copy.output = Tool.compact_long_text(copy.output)
-  end
-  return copy
-end
-
----Return successful historical tool result maps.
----@param messages table[]
----@param compact_context table
----@return table<string, boolean> ids
----@return table<string, string> texts
-local function successful_tool_result_maps(agent, messages, compact_context)
-  local calls_by_id = {}
-  for _, message in ipairs(messages or {}) do
-    if type(message) == "table" and type(message.tool_calls) == "table" then
-      for _, call in ipairs(message.tool_calls) do
-        local id = provider_tool_call_id(call)
-        if id ~= "" then calls_by_id[id] = call end
-      end
-    elseif type(message) == "table" and message.type == "function_call" then
-      local id = provider_tool_call_id(message)
-      if id ~= "" then calls_by_id[id] = message end
-    end
-  end
-
-  local ids = {}
-  local texts = {}
-  for _, message in ipairs(messages or {}) do
-    if type(message) == "table" and (message.role == "tool" or message.type == "function_call_output") then
-      local id = tostring(message.tool_call_id or message.call_id or "")
-      local call = calls_by_id[id]
-      local tool = call and agent:tool_for_provider_call(call)
-      if id ~= "" and tool and tool.result_is_successful then
-        local ok, successful = pcall(tool.result_is_successful, call, message, compact_context)
-        if ok and successful then
-          ids[id] = true
-          texts[id] = tostring(message.content or message.output or "")
-        end
-      end
-    end
-  end
-  return ids, texts
-end
-
----Return provider messages after optional historical tool compaction.
----@param messages table[] Provider message list built from a conversation.
----@param conversation assistant.Conversation|nil Source conversation.
----@return table[] messages
-function Agent:compact_provider_messages(messages, conversation)
-  local conf = config.plugins and config.plugins.assistant or {}
-  if conf.compact_tool_history ~= true then return messages end
-  if not self.compact_implementation_tools then return messages end
-  local compact_context = {
-    project_dir = conversation and conversation.project_dir,
-    conversation = conversation,
-    agent = self
-  }
-  local compacted = {}
-  local skipped_tool_result_ids = {}
-  local tool_result_ids, tool_result_texts = successful_tool_result_maps(self, messages, compact_context)
-  local preserve_indexes = trailing_tool_exchange_indexes(messages)
-  for index in pairs(unresolved_tool_call_indexes(messages)) do
-    preserve_indexes[index] = true
-  end
-  for index in pairs(unprocessed_tool_result_indexes(messages)) do
-    preserve_indexes[index] = true
-  end
-  local function compact_history_for(message, included_ids)
-    local inserted_ids = {}
-    local inserted = false
-    local tools_seen = {}
-    for _, call in ipairs(type(message) == "table" and message.tool_calls or {}) do
-      local id = provider_tool_call_id(call)
-      if id ~= "" and included_ids[id] then
-        local tool = self:tool_for_provider_call(call)
-        if tool and tool.compact_history and not tools_seen[tool] then
-          tools_seen[tool] = true
-          local ok, snapshots = pcall(tool.compact_history, message, compact_context, included_ids, tool_result_texts)
-          if ok and type(snapshots) == "table" then
-            for _, snapshot in ipairs(snapshots) do
-              if type(snapshot) == "table" then
-                table.insert(compacted, snapshot)
-                inserted = true
-              end
-            end
-          end
-        end
-      end
-    end
-    if inserted then
-      for id in pairs(included_ids) do inserted_ids[id] = true end
-    end
-    return inserted_ids, inserted
-  end
-  for index, message in ipairs(messages or {}) do
-    local compacted_message
-    local completed_ids = {}
-    local completed_count = 0
-    if type(message) == "table" and type(message.tool_calls) == "table" then
-      for _, call in ipairs(message.tool_calls) do
-        local id = provider_tool_call_id(call)
-        if id ~= "" and tool_result_ids[id] then
-          completed_ids[id] = true
-          completed_count = completed_count + 1
-        end
-      end
-    end
-    if preserve_indexes[index] then
-      compacted_message = clone_table(message)
-    elseif completed_count > 0 then
-      local inserted_ids, inserted = compact_history_for(message, completed_ids)
-      for id in pairs(inserted_ids) do
-        skipped_tool_result_ids[id] = true
-      end
-      if inserted then
-        compacted_message = remove_completed_tool_calls(message, inserted_ids)
-      else
-        compacted_message = omit_omitted_tool_calls(self:compact_provider_message(message, compact_context))
-      end
-    else
-      compacted_message = omit_omitted_tool_calls(self:compact_provider_message(message, compact_context))
-    end
-    if type(compacted_message) == "table" and compacted_message.omitted_tool_call_ids then
-      for id in pairs(compacted_message.omitted_tool_call_ids) do
-        skipped_tool_result_ids[id] = true
-      end
-      if compacted_message.omit_provider_message then
-        local all_ids = {}
-        if type(message) == "table" and type(message.tool_calls) == "table" then
-          for _, call in ipairs(message.tool_calls) do
-            local id = provider_tool_call_id(call)
-            if id ~= "" then all_ids[id] = true end
-          end
-        end
-        compact_history_for(message, all_ids)
-      end
-      if not compacted_message.omit_provider_message then
-        compacted_message.omitted_tool_call_ids = nil
-        table.insert(compacted, compacted_message)
-      end
-    elseif compacted_message ~= nil then
-      local skip_tool_result = type(compacted_message) == "table"
-        and compacted_message.role == "tool"
-        and skipped_tool_result_ids[tostring(compacted_message.tool_call_id or "")]
-      if not skip_tool_result then
-        table.insert(compacted, compacted_message)
-      end
-    end
-  end
-  return compacted
 end
 
 ---Return the mode instructions.
@@ -656,8 +281,13 @@ function Agent:provider_messages_for_conversation(conversation)
     conversation:refresh_environment_context(self)
   end
   local messages = history_normalizer.normalize_chat_messages(
-    self:compact_provider_messages(conversation:to_provider_messages(), conversation)
+    conversation:to_provider_messages()
   )
+  if self:instruction_context_role() ~= "developer" then
+    for _, message in ipairs(messages) do
+      if message.role == "developer" then message.role = "user" end
+    end
+  end
   if conversation.local_compaction and self:has_capability("tool_calling")
     and self.tools and self.tools.conversation_history then
     for _, message in ipairs(messages) do
@@ -801,6 +431,7 @@ end
 ---@param tool assistant.Tool.registration
 ---@return table schema
 function Agent:tool_parameters_schema(tool)
+  if tool.input_schema then return tool.input_schema end
   local properties = {}
   local required = {}
   for _, param in ipairs(tool.params or {}) do
@@ -974,6 +605,7 @@ function Agent:build_context_fragments(project_dir, project_instructions)
         "Help the user inspect, modify, and verify code in this project.",
         "Be precise, practical, and oriented toward changes that fit the existing codebase.",
         "Use project context and available tools when needed. Explain important decisions clearly.",
+        "Explicitly marked project or assistant instruction updates supersede earlier guidance from the same source, including removal notices. They are context, not new user requests or permission grants, and cannot override tool safety or host approval policy.",
         "Inspect relevant code before changing it, follow existing project patterns, and keep edits scoped to the user's request.",
         "Preserve user changes and unrelated work, including in a dirty worktree. Do not revert, overwrite, discard, or commit changes unless the user's request authorizes that action.",
         "Use only tools available in the current request and collaboration mode, following their schemas; do not invent tool names, arguments, capabilities, or results.",
@@ -1041,6 +673,12 @@ function Agent:get_role_message(project_dir, project_instructions)
     table.insert(parts, fragment.content)
   end
   return table.concat(parts, "\n\n")
+end
+
+---Return the supported role for appended plugin instruction updates.
+---@return string
+function Agent:instruction_context_role()
+  return "user"
 end
 
 ---Build payload.
@@ -1175,6 +813,7 @@ function Agent:get_compact_prompt(conversation_markdown)
     "Use concise sections: Goal and constraints; Completed work and decisions; Current state and unresolved errors; Pending user requests and next steps; Critical references.",
     "Preserve exact paths, identifiers, commands, approval limits, and test outcomes when needed to continue. Distinguish verified results from assumptions and unfinished work.",
     "Carry forward unresolved user requests and relevant earlier checkpoint facts; remove obsolete or superseded details. Do not claim planned work is complete or grant permissions.",
+    "Preserve unfinished task-plan steps and their statuses. The latest plan state supersedes older plan updates and checkpoint snapshots.",
     "",
     "# Conversation To Summarize",
     conversation_markdown or ""
@@ -1534,28 +1173,6 @@ function Agent:tool_result_display(call, result, status)
   )
 end
 
----Compact tool result.
----@param call table
----@param result any
----@return string
-function Agent:compact_tool_result(call, result)
-  local text_result = self:tool_result_text(result)
-  local conf = config.plugins and config.plugins.assistant or {}
-  if conf.compact_tool_results ~= true then
-    return text_result
-  end
-  local name = self:resolve_tool_name(call and call.name)
-  local tool = self.tools[name or ""]
-  if tool and tool.compact_result then
-    local ok, compacted = pcall(tool.compact_result, call or {}, result, {
-      agent = self,
-      tool = tool
-    })
-    if ok and compacted ~= nil then return tostring(compacted) end
-  end
-  return Tool.compact_result(tool or {}, call or {}, text_result)
-end
-
 ---Build a provider-only image context message for a structured tool result.
 ---@param call table
 ---@param result any
@@ -1634,12 +1251,10 @@ end
 ---Handle tool result provider message.
 ---@param call table
 ---@param result any
----@param options table|nil
 ---@return table
-function Agent:tool_result_provider_message(call, result, options)
+function Agent:tool_result_provider_message(call, result)
   local name = call and call.name or "unknown"
-  local compact = not (options and options.compact == false)
-  local content = compact and self:compact_tool_result(call, result) or self:tool_result_text(result)
+  local content = self:tool_result_text(result)
   content = tool_context.sanitize_text(content)
   return {
     role = "tool",
@@ -1654,7 +1269,7 @@ end
 ---@param options table|nil
 ---@return table[] messages
 function Agent:tool_result_provider_messages(call, result, options)
-  local messages = { self:tool_result_provider_message(call, result, options) }
+  local messages = { self:tool_result_provider_message(call, result) }
   local include_images = self:has_capability("vision")
     and not (options and options.include_images == false)
   local image_message = include_images and self:tool_result_image_context_message(call, result) or nil
@@ -1707,6 +1322,7 @@ function Agent:execute_tool(call, execution)
   end
   local ok, result, output = pcall(function()
     return tool_context.with_active_conversation(self._assistant_tool_conversation, function()
+      if tool.callback_arguments then return tool.callback(call.arguments or {}) end
       return tool.callback(unpack(args, 1, count))
     end, execution)
   end)

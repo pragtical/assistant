@@ -19,7 +19,6 @@ function Kimi:new(options)
   options.models_endpoint = options.models_endpoint or "/v1/models"
   options.model = options.model or "kimi-k3.1-pro"
   options.api_key_env = options.api_key_env or "MOONSHOT_API_KEY"
-  options.compact_implementation_tools = options.compact_implementation_tools ~= false
   self.context_override = options.options and options.options.context
     or options.model_metadata and options.model_metadata.context_window
   options.model_metadata = common.merge({

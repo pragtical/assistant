@@ -2,8 +2,8 @@ local core_json = require "core.json"
 
 ---JSON encoder helpers for assistant session/provider payloads.
 ---
----The stock JSON encoder is still used for pretty output; this module adds a
----yielding compact encoder and an explicit empty-array marker.
+---Object keys are sorted recursively for stable provider request prefixes.
+---Encoding yields cooperatively and supports an explicit empty-array marker.
 ---@class assistant.jsonutil
 local jsonutil = {}
 jsonutil.empty_array = setmetatable({}, { __jsonutil_empty_array = true })
@@ -76,11 +76,17 @@ local function encode_table(value, state, stack)
     stack[value] = nil
     return #result > 0 and ("[" .. table.concat(result, ",") .. "]") or "{}"
   end
-  for key, item in pairs(value) do
+  local keys = {}
+  for key in pairs(value) do
     if type(key) ~= "string" then
       error("invalid table: mixed or invalid key types")
     end
-    result[#result + 1] = encode_string(key, state.literal_strings) .. ":" .. encode_value(item, state, stack)
+    keys[#keys + 1] = key
+    maybe_yield(state)
+  end
+  table.sort(keys)
+  for _, key in ipairs(keys) do
+    result[#result + 1] = encode_string(key, state.literal_strings) .. ":" .. encode_value(value[key], state, stack)
   end
   stack[value] = nil
   return "{" .. table.concat(result, ",") .. "}"
@@ -102,16 +108,15 @@ encode_value = function(value, state, stack)
   error("unexpected type '" .. kind .. "'")
 end
 
----Encode compact JSON; literal_strings disables Pragtical sentinel interpretation.
+---Encode ordered JSON; literal_strings disables Pragtical sentinel interpretation.
 ---@param value any
 ---@param options table|boolean|nil
 ---@return string
 function jsonutil.encode(value, options)
-  if options == true or (type(options) == "table" and options.prettify) then
-    return core_json.encode(value, true)
-  end
   local state = type(options) == "table" and options or {}
-  return encode_value(value, state, {})
+  local encoded = encode_value(value, state, {})
+  if options == true or state.prettify then return core_json.prettify(encoded) end
+  return encoded
 end
 
 return jsonutil

@@ -104,6 +104,15 @@ Conversation sessions are project-local JSON files stored in:
 Runtime environment context is sent as a separate provider-only context message
 and should remain separate from the main system role message.
 
+Keep the generated base system prompt stable. AGENTS.md is separate user-role
+context; append explicit replacement/removal notices when it changes. Append
+plugin guidance changes as developer messages where supported, otherwise as
+contextual user messages. Persist last-sent instruction state, hide updates from
+the transcript, and never treat them as user tasks or approval grants. At a
+checkpoint retain the latest instruction message per source within its fixed
+cutoff; later updates must not replace those retained messages. Legacy generated
+prompts may be migrated once only when their saved fragment hashes still match.
+
 Do not persist secrets or transient HTTP/process handles in saved sessions.
 Raw provider logs and live-test artifacts may contain prompts, paths, provider
 payloads, and generated code; treat them as local debug artifacts unless they
@@ -136,9 +145,14 @@ framed reads, stderr draining, cancellation, and process cleanup.
 ### Provider Implementation Constraints
 
 Native Anthropic Messages requests use API version 2026-10-21. Omit temperature,
-top_p, and top_k from conversation, title, and compaction requests. Discover
-models through /v1/models with bounded pagination and use advertised thinking,
-effort, image-input, and token-limit capabilities. `agent/anthropic_models.lua`
+top_p, and top_k from conversation, title, and compaction requests. Conversation
+requests use top-level automatic prompt caching with `cache_retention` set to
+`none`, `short`, or `long` (`short` by default). Gate it to the official Messages
+endpoint unless the agent enables `capabilities.automatic_prompt_caching`.
+Never inherit these controls in DeepSeek, title, or compaction requests. Keep caching out of
+saved content blocks and preserve cumulative cache-read/write usage counters.
+Discover models through /v1/models with bounded pagination and use advertised
+thinking, effort, image-input, and token-limit capabilities. `agent/anthropic_models.lua`
 owns capability selection and conservative offline defaults; do not replace
 server capabilities with guesses from a model name.
 
@@ -216,6 +230,15 @@ Tool results are output data, not workflow instructions. Implementation-mode
 guidance should encourage completing edits and verification without forcing
 another provider request after every answer.
 
+Never compact completed tool results, omit historical tool arguments, or replace
+tool exchanges with file snapshots or summaries. Preserve their provider-facing
+payloads across later turns to avoid needless prompt-cache invalidation. UI
+activity previews and per-call output limits are separate from provider-history
+rewrites. Conversation checkpoint compaction remains a separate operation.
+Plan updates stay in chronological tool history; assistant_plan is UI state,
+not a mutable system message. Capture unfinished plans once in the checkpoint
+when compacting, never regenerate an early plan message on each request.
+
 HTTP and Anthropic queued prompts are delivered in order between tool batches,
 followed by a provider-only continuation instruction. Do not interrupt running
 tools or approvals. Native Codex steering retains queued input until server
@@ -250,6 +273,47 @@ HTTP 429 verification pages remain available for human input; ordinary
 rate-limit responses are reported without automatic retries.
 
 ## Tools
+
+Optional host-managed MCP support lives in `mcp/`; its management views are
+`ui/mcpservers.lua` and `ui/mcpserverdialog.lua`. MCP tools belong to the attached
+conversation/agent, never the global external-tool registry. Keep the provider's
+top-level MCP bridge schemas fixed: return complete inputSchema definitions in
+discovery results and execute via mcp_call_tool with raw argument objects. Never
+register discovered tools as provider-visible namespaced schemas. Keep native
+Codex/ACP ownership separate from host-managed HTTP tools.
+
+Treat all external descriptions and annotations as untrusted. MCP calls require
+approval unless the user explicitly grants the selected server access for the
+open conversation; a readOnlyHint is not permission. Session grants are
+memory-only, scoped to the exact server configuration, and shared by the MCP
+bridge operations. Server launch/connect trust
+is separate and scoped to the exact configuration and conversation. Never save
+resolved environment credentials, tokens, subprocess handles, or transport
+sessions in conversation state. Use only environment-backed authentication for
+now; do not claim OAuth support. Modern MCP requests use per-request metadata,
+MRTR input continuations, and safe mirrored HTTP headers. Legacy initialization
+belongs in mcp/legacy.lua. Never replay effectful calls after transport failure.
+
+Run tests/mcp.lua, tests/mcp_process.lua, and tests/mcp_view.lua when changing
+these modules. The process/view tests use an optional LuaJIT synthetic server,
+not a live provider. plans/ contains local planning material, not release docs.
+
+MCP deadlines separate connection/catalog requests from tool/resource/prompt
+execution. Only increasing finite progress on an active request's token may
+reset its inactivity deadline; an absolute maximum always applies. Align HTTP
+transport deadlines with the client policy. Timeout errors must identify the
+server, operation and elapsed limit without exposing credentials or replaying
+calls. Preserve per-server timeout settings when editing either transport.
+Modern HTTP response streams must not resolve unrelated request IDs or progress
+tokens. Filter invalid x-mcp-header definitions out of HTTP tool catalogs rather
+than breaking valid tools. Keep legacy HTTP cancellation notifications distinct
+from modern cancellation by stream closure. Network failures, HTTP 5xx and rate
+limits must not trigger a legacy initialization fallback.
+
+Do not claim exhaustive MCP conformance: OAuth, optional subscriptions, Tasks,
+MCP Apps, and the deprecated HTTP+SSE transport are not implemented. Legacy
+Streamable HTTP supports request-scoped SSE but not a standalone GET notification
+stream or resumable event IDs. Advertise only implemented client capabilities.
 
 Registered assistant tools currently include:
 
@@ -289,6 +353,8 @@ Useful focused suites, run from the plugin root:
 ```sh
 SDL_VIDEO_DRIVER=dummy pragtical test tests/tools.lua
 SDL_VIDEO_DRIVER=dummy pragtical test tests/agent.lua
+SDL_VIDEO_DRIVER=dummy pragtical test tests/tool_history.lua
+SDL_VIDEO_DRIVER=dummy pragtical test tests/instruction_context.lua
 SDL_VIDEO_DRIVER=dummy pragtical test tests/backend_http.lua
 SDL_VIDEO_DRIVER=dummy pragtical test tests/backend_reliability.lua
 SDL_VIDEO_DRIVER=dummy pragtical test tests/backend_acp.lua

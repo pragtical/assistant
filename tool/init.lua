@@ -9,15 +9,14 @@
 ---@field params table[]|nil Provider-facing parameter definitions.
 ---@field read_only boolean|nil Whether the tool is read-only for permission handling.
 ---@field requires_approval fun(args: table, context: table?): boolean|nil|nil Custom approval predicate.
----@field compact_result fun(call: table|nil, result: any, context: table|nil): string|nil|nil Compact a tool result before provider reuse.
----@field compact_provider_call fun(call: table, context: table|nil): table|nil|nil Compact a historical provider tool call.
----@field compact_history fun(call: table|nil, result_message: table|nil, context: table|nil): table|string|nil|nil Compact historical call/result pairs.
 ---@field activity_label fun(call: table|nil, status: string|nil, result: any, context: table|nil): string|nil|nil Short activity label.
 ---@field activity_markdown fun(call: table|nil, status: string|nil, result: any, context: table|nil): string|nil|nil Verbose activity Markdown.
 ---@field compact_activity_markdown fun(call: table|nil, status: string|nil, result: any, context: table|nil): string|nil|nil Compact activity Markdown.
----@field result_is_successful fun(call: table|nil, result_message: table|nil, context: table|nil): boolean|nil|nil Whether a historical result represents a successful operation.
 ---@field denied_result fun(call: table|nil, context: table|nil): string|nil|nil Provider-facing result when the user denies execution.
 ---@field additional_properties boolean|nil JSON-schema additionalProperties value.
+---@field input_schema table|nil Complete JSON Schema, when a parameter list is insufficient.
+---@field callback_arguments boolean|nil Pass the complete argument object to callback.
+---@field allow_session_approval boolean|nil False requires approval for each call.
 
 ---Instantiated assistant tool.
 ---
@@ -33,37 +32,19 @@
 ---@field params table[]|nil
 ---@field read_only boolean|nil
 ---@field requires_approval function|nil
----@field compact_result function|nil
----@field compact_provider_call function|nil
----@field compact_history function|nil
 ---@field activity_label function|nil
 ---@field activity_markdown function|nil
 ---@field compact_activity_markdown function|nil
----@field result_is_successful function|nil
 ---@field denied_result function|nil
 ---@field additional_properties boolean|nil
+---@field input_schema table|nil
+---@field callback_arguments boolean|nil
+---@field allow_session_approval boolean|nil
 local core = require "core"
-local json = require "core.json"
 local common = require "core.common"
-local jsonutil = require "plugins.assistant.jsonutil"
-local history_normalizer = require "plugins.assistant.history_normalizer"
 
 local Tool = {}
 Tool.__index = Tool
-
-Tool.ARGUMENT_STRING_LIMIT = 2048
-Tool.RESULT_CONTENT_LIMIT = 48000
-Tool.RESULT_HEAD_LIMIT = 32000
-Tool.RESULT_TAIL_LIMIT = 8000
-
-Tool.LARGE_ARGUMENT_KEYS = {
-  content = true,
-  contents = true,
-  file_content = true,
-  new_content = true,
-  patch = true,
-  text = true
-}
 
 ---Wrap text in a Markdown code fence.
 ---@param text any
@@ -234,10 +215,10 @@ function Tool.first_lines(text, max_lines)
   return output
 end
 
----Return a compact activity detail for a result.
+---Return a bounded UI-only preview without changing the provider result.
 ---@param result any
 ---@return string|nil
-function Tool.compact_result_detail(result)
+function Tool.activity_result_detail(result)
   local text = Tool.result_text(result)
   if text == "" then return nil end
   if #text > 12000 then text = text:sub(1, 12000) .. "\n\n... truncated for transcript ..." end
@@ -254,88 +235,6 @@ function Tool.clone_table(value)
     copy[key] = Tool.clone_table(item)
   end
   return copy
-end
-
----Compact long text for provider context.
----@param text any
----@param limit integer|nil
----@return string
-function Tool.compact_long_text(text, limit)
-  text = tostring(text or "")
-  limit = limit or Tool.RESULT_CONTENT_LIMIT
-  if #text <= limit then return text end
-  local omitted = #text - Tool.RESULT_HEAD_LIMIT - Tool.RESULT_TAIL_LIMIT
-  if omitted < 0 then omitted = #text - limit end
-  return table.concat({
-    text:sub(1, Tool.RESULT_HEAD_LIMIT),
-    "",
-    string.format("... omitted %d bytes from prior tool result ...", math.max(0, omitted)),
-    "",
-    text:sub(-Tool.RESULT_TAIL_LIMIT)
-  }, "\n")
-end
-
----Compact large JSON argument string values.
----@param arguments string|nil
----@return string|nil
-function Tool.compact_arguments(arguments)
-  local ok, decoded = pcall(json.decode, arguments or "")
-  if not ok then return arguments end
-  if type(decoded) ~= "table" then return arguments end
-  local changed = false
-  local compacted = Tool.clone_table(decoded)
-  local function visit(tbl)
-    for key, value in pairs(tbl) do
-      if type(value) == "table" then
-        visit(value)
-      elseif type(value) == "string" then
-        local key_name = tostring(key)
-        if Tool.LARGE_ARGUMENT_KEYS[key_name] or #value > Tool.ARGUMENT_STRING_LIMIT then
-          tbl[key] = string.format("[omitted %d bytes from prior tool argument `%s`]", #value, key_name)
-          changed = true
-        end
-      end
-    end
-  end
-  visit(compacted)
-  return changed and jsonutil.encode(compacted) or arguments
-end
-
----Return whether a provider tool call already contains omitted arguments.
----@param call table
----@return boolean
-function Tool.call_has_omitted_arguments(call)
-  local fn = type(call) == "table" and type(call["function"]) == "table" and call["function"] or nil
-  local arguments = fn and fn.arguments or type(call) == "table" and call.arguments or nil
-  if type(arguments) ~= "string" then return false end
-  local ok, decoded = pcall(json.decode, arguments)
-  if not ok or type(decoded) ~= "table" then return false end
-  return history_normalizer.contains_omitted_tool_argument(decoded)
-end
-
----Compact one provider tool/function call.
----@param call table
----@return table
-function Tool:compact_provider_call(call)
-  local copy = Tool.clone_table(call)
-  local fn = type(copy) == "table" and type(copy["function"]) == "table" and copy["function"] or nil
-  if fn and type(fn.arguments) == "string" and not Tool.call_has_omitted_arguments(copy) then
-    fn.arguments = Tool.compact_arguments(fn.arguments)
-  elseif type(copy) == "table" and copy.type == "function_call"
-    and type(copy.arguments) == "string"
-    and not Tool.call_has_omitted_arguments(copy)
-  then
-    copy.arguments = Tool.compact_arguments(copy.arguments)
-  end
-  return copy
-end
-
----Compact one provider tool result.
----@param _ table|nil
----@param result any
----@return string
-function Tool:compact_result(_, result)
-  return Tool.compact_long_text(result, Tool.RESULT_CONTENT_LIMIT)
 end
 
 ---Return the default provider-facing result for a denied tool call.
@@ -381,7 +280,7 @@ function Tool:activity_markdown(call, status, result, context)
   if status then table.insert(lines, "Status: " .. tostring(status)) end
   if result ~= nil and result ~= "" then
     table.insert(lines, "")
-    table.insert(lines, Tool.compact_result_detail(result) or "")
+    table.insert(lines, Tool.activity_result_detail(result) or "")
   end
   return table.concat(lines, "\n")
 end
@@ -394,12 +293,6 @@ end
 ---@return string
 function Tool:compact_activity_markdown(_, status, _, _)
   return "**Calling " .. tostring(self.name or "tool") .. "**:" .. Tool.status_suffix(status)
-end
-
----Return whether a tool result represents a successful historical operation.
----@return boolean
-function Tool:result_is_successful()
-  return false
 end
 
 ---Create a new instance.
@@ -428,12 +321,6 @@ function Tool:registration(agent, facade)
     end
   end
   registration.name = registration.name or self.name
-  registration.compact_result = registration.compact_result or function(call, result, context)
-    return Tool.compact_result(registration, call, result, context)
-  end
-  registration.compact_provider_call = registration.compact_provider_call or function(call, context)
-    return Tool.compact_provider_call(registration, call, context)
-  end
   registration.activity_label = registration.activity_label or function(call, status, result, context)
     return Tool.activity_label(registration, call, status, result, context)
   end
@@ -442,9 +329,6 @@ function Tool:registration(agent, facade)
   end
   registration.compact_activity_markdown = registration.compact_activity_markdown or function(call, status, result, context)
     return Tool.compact_activity_markdown(registration, call, status, result, context)
-  end
-  registration.result_is_successful = registration.result_is_successful or function(call, result_message, context)
-    return Tool.result_is_successful(registration, call, result_message, context)
   end
   registration.denied_result = registration.denied_result or function(call, context)
     return Tool.denied_result(registration, call, context)

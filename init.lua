@@ -70,8 +70,6 @@ config.plugins.assistant = common.merge({
   reasoning_activity_messages = true,
   persist_reasoning_content = true,
   raw_markdown_line_wrapping = true,
-  compact_tool_results = false,
-  compact_tool_history = false,
   generate_conversation_titles = true,
   stream = false,
   request_timeout_ms = 1800000,
@@ -106,8 +104,11 @@ config.plugins.assistant = common.merge({
   web_search_results_path = "",
   web_timeout_ms = 10000,
   web_allow_hosts = {},
+  mcp = { enabled = true, servers = {} },
   config_spec = {
     name = "Assistant",
+    { label = "Enable Registered MCP Servers", path = "mcp.enabled", type = "toggle", default = true,
+      description = "Expose configured MCP servers to HTTP agents. Servers still require explicit trust and tool approval." },
     {
       label = "Agent",
       description = "Default assistant provider.",
@@ -234,20 +235,6 @@ config.plugins.assistant = common.merge({
       type = "number",
       default = 65536,
       min = 1
-    },
-    {
-      label = "Compact Tool Results",
-      description = "Compact tool results before sending them back to HTTP/OpenAI-compatible models - experimental.",
-      path = "compact_tool_results",
-      type = "toggle",
-      default = false
-    },
-    {
-      label = "Compact Tool History",
-      description = "Compact historical tool call/result messages before provider requests - experimental.",
-      path = "compact_tool_history",
-      type = "toggle",
-      default = false
     },
     {
       label = "Reasoning Effort",
@@ -904,6 +891,10 @@ assistant.register_backend("appserver", AppServerBackend)
 assistant.register_backend("acp", AcpBackend)
 
 command.add(nil, {
+  ["assistant:mcp-servers"] = function()
+    local Servers = require "plugins.assistant.ui.mcpservers"
+    core.root_view:get_active_node():add_view(Servers())
+  end,
   ["assistant:browser-search-setup"] = function()
     local Setup = require "plugins.assistant.ui.websearchsetup"
     core.root_view:get_active_node():add_view(Setup())
@@ -1119,6 +1110,7 @@ core.menu_view:register({ "tools" }, {
       { id = "cancel", text = "Cancel Response", command = "assistant-conversation:cancel" },
       core.menu_view.DIVIDER,
       { id = "configure-assistant", text = "Configure Assistant...", command = "assistant:configure" },
+      { id = "mcp-servers", text = "MCP Servers...", command = "assistant:mcp-servers" },
       { id = "browser-search-setup", text = "Browser Search Setup...", command = "assistant:browser-search-setup" }
     }
   }
@@ -1148,6 +1140,8 @@ if not core._assistant_browser_exit_hook then
   local previous_exit = core.exit
   core.exit = function(quit_fn, force)
     previous_exit(function()
+      local mcp = package.loaded["plugins.assistant.mcp"]
+      if mcp then mcp.close() end
       local browser = package.loaded["plugins.assistant.web.browser"]
       if not browser or browser.is_stopped() then quit_fn(); return end
       browser.shutdown_for_exit()

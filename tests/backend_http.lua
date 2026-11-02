@@ -2208,11 +2208,9 @@ test.describe("assistant http backend", function()
     test.equal(second_body.messages[#second_body.messages].role, "tool")
   end)
 
-  test.it("sends fresh tool results un-compacted and compacts them after final response", function()
+  test.it("preserves full tool results after the final response", function()
     local restore_background_threads = run_background_threads_immediately()
     local old_post = http.post
-    local old_compact = config.plugins.assistant.compact_tool_results
-    config.plugins.assistant.compact_tool_results = true
     local calls = 0
     local second_body
     local large_result = string.rep("0123456789", 7000)
@@ -2253,9 +2251,6 @@ test.describe("assistant http backend", function()
       callback = function()
         return large_result
       end,
-      compact_result = function()
-        return "compacted large read"
-      end,
       read_only = true,
       params = {
         { name = "path", type = "string" }
@@ -2270,7 +2265,6 @@ test.describe("assistant http backend", function()
     end)
 
     http.post = old_post
-    config.plugins.assistant.compact_tool_results = old_compact
     restore_background_threads()
     local fresh_tool_message = second_body.messages[#second_body.messages]
     local stored_tool_message
@@ -2283,10 +2277,8 @@ test.describe("assistant http backend", function()
 
     test.equal(response, "done")
     test.equal(fresh_tool_message.role, "tool")
-    test.equal(fresh_tool_message.content:find(large_result:sub(1, 100), 1, true) ~= nil, true)
-    test.equal(fresh_tool_message.content:find("compacted large read", 1, true), nil)
-    test.equal(stored_tool_message.meta.provider_messages[1].content:find("compacted large read", 1, true) ~= nil, true)
-    test.equal(stored_tool_message.meta.deferred_tool_result, nil)
+    test.equal(fresh_tool_message.content, "Tool `read` result:\n" .. large_result)
+    test.equal(stored_tool_message.meta.provider_messages[1].content, fresh_tool_message.content)
   end)
 
   test.it("recovers streamed string tool arguments with decoded control characters", function()
@@ -3933,6 +3925,9 @@ test.describe("assistant http backend", function()
     local conversation = Conversation(agent, "project")
     conversation.collaboration_mode = "plan"
     conversation:add("assistant", "<proposed_plan>\n# Plan\nBuild later.\n</proposed_plan>", { autosave = false })
+    conversation:add("user", "Project instruction update", {
+      autosave = false, meta = { provider_only = true, contextual = true, instruction_context = "project" }
+    })
     local backend = HttpBackend()
     local done = false
 

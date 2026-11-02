@@ -175,8 +175,10 @@ function Codex:appserver_instructions(conversation)
     parts[#parts + 1] = require("plugins.assistant.jsonutil").encode({ title = memory.title, content = memory.content })
   end
   local builtin = self:get_role_message(conversation.project_dir, conversation.project_instructions)
+  local base = conversation.instruction_context and conversation.instruction_context.assistant
   for _, message in ipairs(conversation.messages or {}) do
-    if message.role == "system" and message.message ~= builtin then parts[#parts + 1] = message.message end
+    if message.role == "system" and not (message.meta and message.meta.assistant_base_context and message.message == base)
+      and message.message ~= builtin then parts[#parts + 1] = message.message end
   end
   return table.concat(parts, "\n\n")
 end

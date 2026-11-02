@@ -6,15 +6,6 @@ local Tool = require "plugins.assistant.tool"
 ---@class assistant.tool.git
 local gittools = {}
 
----Compact compact.
----@param label string
----@return fun(_: assistant.Tool, result: string): string
-local function compact(label)
-  return function(_, result)
-    return context.compact_provider_text_result(result, label)
-  end
-end
-
 ---Read approval.
 ---@param key string
 ---@return fun(arguments: table): boolean
@@ -64,7 +55,6 @@ gittools.tools = {
   Tool:new({
     name = "git_diff",
     callback = gittools.git_diff,
-    compact_result = compact("git diff"),
     description = "Show git diff for a project directory, optionally limited to one path.",
     read_only = true,
     requires_approval = read_approval("directory"),

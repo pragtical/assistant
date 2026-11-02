@@ -2,6 +2,7 @@ local test = require "core.test"
 dofile("tests/helper.inc")
 local common = require "core.common"
 local config = require "core.config"
+local jsonutil = require "plugins.assistant.jsonutil"
 local Conversation = require "plugins.assistant.conversation"
 local Ollama = require "plugins.assistant.agent.ollama"
 
@@ -57,13 +58,14 @@ test.describe("assistant conversation", function()
 
     test.equal(conversation.messages[1].role, "system")
     test.equal(conversation.messages[2].role, "user")
-    test.equal(conversation.messages[2].meta.environment_context, true)
+    test.equal(conversation.messages[2].meta.instruction_context, "project")
     test.equal(conversation.messages[2].meta.provider_only, true)
     test.equal(conversation.messages[1].message:find("coding assistant", 1, true) ~= nil, true)
     test.equal(conversation.messages[1].message:find("Runtime environment:", 1, true), nil)
-    test.equal(conversation.messages[2].message:find("Runtime environment:", 1, true) ~= nil, true)
-    test.equal(conversation.messages[2].message:find(" - cwd: " .. root, 1, true) ~= nil, true)
-    test.equal(conversation.messages[1].message:find("Use local project rules.", 1, true) ~= nil, true)
+    test.equal(conversation.messages[3].message:find("Runtime environment:", 1, true) ~= nil, true)
+    test.equal(conversation.messages[3].message:find(" - cwd: " .. root, 1, true) ~= nil, true)
+    test.equal(conversation.messages[2].message:find("Use local project rules.", 1, true) ~= nil, true)
+    test.equal(conversation.messages[1].message:find("Use local project rules.", 1, true), nil)
     test.equal(conversation.messages[1].message:find("Prefer small patches.", 1, true), nil)
     test.equal(#conversation.memories, 1)
     test.not_nil(conversation.context_snapshot)
@@ -186,12 +188,17 @@ test.describe("assistant conversation", function()
     local agent = Ollama()
     local conversation = Conversation(agent, root)
     local first_snapshot = conversation.context_snapshot
+    local before = {}
+    for i, message in ipairs(agent:build_payload(conversation).messages) do before[i] = jsonutil.encode(message) end
 
     write(root .. PATHSEP .. "AGENTS.md", "Updated rule.")
     local payload = agent:build_payload(conversation)
 
-    test.equal(payload.messages[1].content:find("Updated rule.", 1, true) ~= nil, true)
-    test.equal(conversation.messages[1].message:find("Updated rule.", 1, true) ~= nil, true)
+    for i, encoded in ipairs(before) do test.equal(jsonutil.encode(payload.messages[i]), encoded) end
+    test.equal(payload.messages[#payload.messages].content:find("Updated rule.", 1, true) ~= nil, true)
+    test.equal(payload.messages[#payload.messages].content:find("replace all previously", 1, true) ~= nil, true)
+    test.equal(conversation.messages[1].message:find("Updated rule.", 1, true), nil)
+    test.equal(conversation:to_markdown():find("Updated rule.", 1, true), nil)
     test.equal(conversation.context_snapshot.fragments[3].hash ~= first_snapshot.fragments[3].hash, true)
   end)
 
@@ -203,6 +210,61 @@ test.describe("assistant conversation", function()
 
     test.equal(conversation:refresh_context(agent), false)
     test.equal(conversation.updated_at, updated_at)
+  end)
+
+  test.it("appends removal and restoration notices without changing earlier instruction messages", function()
+    write(root .. PATHSEP .. "AGENTS.md", "Initial rule")
+    local agent, conversation = Ollama(), nil
+    conversation = Conversation(agent, root)
+    local initial = jsonutil.encode(conversation.messages)
+    os.remove(root .. PATHSEP .. "AGENTS.md")
+    test.equal(conversation:refresh_context(agent), true)
+    local removal = conversation.messages[#conversation.messages]
+    test.ok(removal.message:find("no longer apply", 1, true))
+    test.equal(removal.meta.instruction_context, "project")
+    local count = #conversation.messages
+    test.equal(conversation:refresh_context(agent), false)
+    test.equal(#conversation.messages, count)
+    local loaded = Conversation.load(conversation.id, root)
+    test.equal(loaded:refresh_context(agent), false)
+    write(root .. PATHSEP .. "AGENTS.md", "Restored rule")
+    test.equal(loaded:refresh_context(agent), true)
+    test.ok(loaded.messages[#loaded.messages].message:find("Restored rule", 1, true))
+    test.equal(loaded.messages[count].message, removal.message)
+    test.equal(loaded.instruction_context.project, "Restored rule")
+    test.ok(initial:find("Initial rule", 1, true))
+    test.ok(loaded.messages[2].message:find("Initial rule", 1, true))
+  end)
+
+  test.it("migrates generated legacy context once and preserves manually changed system messages", function()
+    write(root .. PATHSEP .. "AGENTS.md", "Old rule")
+    local agent = Ollama()
+    local legacy = Conversation(agent, root)
+    legacy.messages = { { role = "system", message = agent:get_role_message(root, "Old rule") } }
+    legacy.instruction_context = nil
+    write(root .. PATHSEP .. "AGENTS.md", "New rule")
+    test.equal(legacy:refresh_context(agent), true)
+    test.equal(legacy.messages[1].message:find("Old rule", 1, true), nil)
+    test.equal(legacy.messages[1].meta.assistant_base_context, true)
+    test.ok(legacy.messages[2].message:find("New rule", 1, true))
+    local saved = jsonutil.encode(legacy:to_provider_messages())
+    test.equal(Conversation.load(legacy.id, root):refresh_context(agent), false)
+    test.equal(jsonutil.encode(legacy:to_provider_messages()), saved)
+    legacy.instruction_context = nil
+    legacy.messages[1].message = "CUSTOM SYSTEM INSTRUCTION"
+    test.equal(legacy:refresh_context(agent), true)
+    test.equal(legacy.messages[1].message, "CUSTOM SYSTEM INSTRUCTION")
+  end)
+
+  test.it("reestablishes separated instruction context after clearing a conversation", function()
+    write(root .. PATHSEP .. "AGENTS.md", "Current rule")
+    local agent = Ollama()
+    local conversation = Conversation(agent, root)
+    conversation:clear()
+    test.equal(conversation:refresh_context(agent), true)
+    test.equal(conversation.messages[1].role, "system")
+    test.ok(conversation.messages[2].message:find("Current rule", 1, true))
+    test.equal(conversation:refresh_context(agent), false)
   end)
 
   test.it("saves, lists, loads, and deletes project-local sessions", function()
@@ -590,7 +652,7 @@ test.describe("assistant conversation", function()
     test.equal(messages[5].content, "New question")
   end)
 
-  test.it("keeps active task plan in provider context after compaction", function()
+  test.it("captures unfinished plans once in the checkpoint instead of the system prefix", function()
     local conversation = Conversation(Ollama(), root)
     conversation.assistant_plan = {
       explanation = "Ship the feature.",
@@ -609,32 +671,53 @@ test.describe("assistant conversation", function()
     conversation:add("user", "Continue", { autosave = false })
 
     local messages = conversation:to_provider_messages()
-    test.equal(messages[2].role, "system")
-    test.equal(messages[2].content:find("Current task plan", 1, true) ~= nil, true)
-    test.equal(messages[2].content:find("Before your final response", 1, true) ~= nil, true)
+    test.equal(messages[2].role, "assistant")
+    test.equal(messages[2].content:find("Task Plan At Checkpoint", 1, true) ~= nil, true)
     test.equal(messages[2].content:find("- [x] Inspect code", 1, true) ~= nil, true)
-    test.equal(messages[2].content:find("- [ ] Patch backend (in progress)", 1, true) ~= nil, true)
-    test.equal(messages[2].content:find("- [ ] Run tests", 1, true) ~= nil, true)
+    test.equal(messages[2].content:find("- [ ] Patch backend (in_progress)", 1, true) ~= nil, true)
+    test.equal(messages[2].content:find("- [ ] Run tests (pending)", 1, true) ~= nil, true)
+    local checkpoint = messages[2].content
+    conversation.assistant_plan.items[2].status = "completed"
+    conversation.assistant_plan.items[3].status = "completed"
+    test.equal(conversation:to_provider_messages()[2].content, checkpoint)
+    local loaded = Conversation.load(conversation.id, root)
+    test.equal(loaded:to_provider_messages()[2].content, checkpoint)
+    test.equal(loaded.assistant_plan.items[2].status, "in_progress")
   end)
 
-  test.it("omits completed task plan from provider context", function()
+  test.it("does not inject mutable UI plan state into provider context", function()
     local conversation = Conversation(Ollama(), root)
+    conversation:add("user", "Continue", { autosave = false })
+    local before = require("plugins.assistant.jsonutil").encode(conversation:to_provider_messages())
     conversation.assistant_plan = {
       items = {
-        { status = "completed", step = "Inspect code" },
-        { status = "completed", step = "Run tests" }
+        { status = "in_progress", step = "Inspect code" },
+        { status = "pending", step = "Run tests" }
       }
     }
-    conversation:add("user", "Done?", { autosave = false })
+    test.equal(require("plugins.assistant.jsonutil").encode(conversation:to_provider_messages()), before)
+    conversation.assistant_plan.items[1].status = "completed"
+    conversation.assistant_plan.items[2].status = "completed"
+    test.equal(require("plugins.assistant.jsonutil").encode(conversation:to_provider_messages()), before)
+  end)
 
-    local messages = conversation:to_provider_messages()
-    local found = false
-    for _, message in ipairs(messages) do
-      if tostring(message.content or ""):find("Current task plan", 1, true) then
-        found = true
-      end
-    end
-    test.equal(found, false)
+  test.it("captures unfinished plan state from an older checkpoint only once on resume", function()
+    local conversation = Conversation(Ollama(), root)
+    conversation:add("user", "Finish this", { autosave = false })
+    conversation.assistant_plan = { items = { { step = "Verify the backend", status = "pending" } } }
+    conversation:record_local_compaction("Earlier work")
+    conversation.local_compaction.plan_snapshot_captured = nil
+    conversation.local_compaction.summary = "Earlier work"
+    conversation:save()
+    local loaded = Conversation.load(conversation.id, root)
+    local summary = loaded.local_compaction.summary
+    test.ok(summary:find("Verify the backend (pending)", 1, true))
+    test.equal(loaded:to_provider_messages()[2].role, "assistant")
+    loaded.assistant_plan.items[1].status = "completed"
+    loaded:save()
+    local resumed = Conversation.load(conversation.id, root)
+    test.equal(resumed.local_compaction.summary, summary)
+    test.equal(resumed.assistant_plan.items[1].status, "completed")
   end)
 
   test.it("persists local compaction metadata", function()

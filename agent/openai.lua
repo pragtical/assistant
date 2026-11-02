@@ -1,10 +1,16 @@
 local common = require "core.common"
 local history_normalizer = require "plugins.assistant.history_normalizer"
+local jsonutil = require "plugins.assistant.jsonutil"
 local Agent = require "plugins.assistant.agent"
 
 ---OpenAI Responses API agent.
 ---@class assistant.agent.OpenAI : assistant.Agent
 local OpenAI = Agent:extend()
+
+---@return string
+function OpenAI:instruction_context_role()
+  return "developer"
+end
 
 ---Create a new instance.
 ---@param options table|nil
@@ -60,7 +66,7 @@ local function response_arguments_text(call)
   if type(text) == "string" and text ~= "" and type(json.decode(text)) == "table" then
     return text
   end
-  return json.encode(call and call.arguments or {})
+  return jsonutil.encode(call and call.arguments or {})
 end
 
 ---Build payload.
@@ -277,14 +283,12 @@ end
 ---Handle tool result provider message.
 ---@param call table
 ---@param result any
----@param options table|nil
 ---@return table
-function OpenAI:tool_result_provider_message(call, result, options)
-  local compact = not (options and options.compact == false)
+function OpenAI:tool_result_provider_message(call, result)
   return {
     type = "function_call_output",
     call_id = call.call_id or call.id,
-    output = compact and self:compact_tool_result(call, result) or self:tool_result_text(result)
+    output = self:tool_result_text(result)
   }
 end
 

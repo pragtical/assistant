@@ -83,6 +83,19 @@ test.describe("assistant checkpoint compaction", function()
     test.equal(Conversation.load(value.id, context.project).local_compaction.retained_message_count, 1)
   end)
 
+  test.test("includes the latest plan state when summarizing an earlier checkpoint", function(context)
+    local value = conversation(context)
+    value.assistant_plan = { items = { { step = "Finish the backend", status = "in_progress" } } }
+    value:record_local_compaction("Earlier work")
+    test.ok(value.local_compaction.summary:find("Finish the backend (in_progress)", 1, true))
+    value.assistant_plan.items[1].status = "completed"
+    local source = value:to_compaction_markdown()
+    test.ok(source:find("## Latest task plan state", 1, true))
+    test.ok(source:find("Finish the backend (completed)", 1, true))
+    value:record_local_compaction("The backend work is finished.")
+    test.equal(value.local_compaction.summary, "The backend work is finished.")
+  end)
+
   test.test("invalidates pre-compaction usage rather than treating summarizer usage as context", function(context)
     local value = conversation(context)
     value:set_usage({ total_tokens = 900000, context = 1000000 })

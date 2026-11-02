@@ -38,6 +38,10 @@ memories, and current environment information. Saved conversations and memories
 are stored under `.pragtical/assistant/sessions/` and
 `.pragtical/assistant/memories/` respectively.
 
+HTTP conversations pick up edits or removal of `AGENTS.md` as hidden instruction
+updates without rewriting earlier messages. Unchanged instructions are not
+resent after each request or when resuming a session.
+
 Optional raw and protocol logs help troubleshoot provider issues. These can
 contain prompts, paths, and generated code; review them before sharing.
 
@@ -56,7 +60,7 @@ The plugin is configured through `config.plugins.assistant`. Common options:
 - `stream`: streaming responses
 - `reasoning_effort`: global reasoning preference; provider options may differ
 - `send_max_tokens`, `send_max_tokens_amount`: output limits
-- `compact_tool_results`, `compact_tool_history`, `auto_compact`: context use
+- `auto_compact`: conversation checkpoint compaction
 - `verbose_tool_calling`, `verbose_activity`: detailed transcript output
 - `reasoning_activity_messages`: show reasoning activity when available
 - `generate_conversation_titles`: automatic conversation titles
@@ -98,9 +102,74 @@ capabilities from the provider. Model selection shows supported reasoning
 choices. Sampling settings such as temperature and top-p are not sent to native
 Anthropic requests because that API version no longer accepts them.
 
+Anthropic conversation prompt caching defaults to five minutes. Agent Settings >
+Anthropic > Cache Retention offers Off, Short (5 minutes), and Long (1 hour).
+One-hour retention has higher cache-write costs. Titles and conversation-summary
+requests do not opt into caching. This uses Anthropic's automatic caching without
+changing conversation history; actual cache hits depend on the provider's minimum
+prefix length and cache lifetime. See [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
+
+Caching is enabled by default only for the official Anthropic Messages endpoint,
+not DeepSeek. For another endpoint that explicitly supports automatic Anthropic
+caching, configure its Anthropic agent with
+`capabilities = { automatic_prompt_caching = true }`. Set `cache_retention` to
+`"none"`, `"short"` (default), or `"long"` through configuration or Agent Settings.
+
 DeepSeek Anthropic uses DeepSeek's own model catalog. Flash supports image
 inputs; Pro does not. Its None, Low, High, and Max reasoning choices are separate
 from native Anthropic's model-specific thinking modes.
+
+## MCP Servers
+
+Open Tools > Assistant > MCP Servers, or run `assistant:mcp-servers`, to add,
+edit, enable, test, or remove servers. Local servers use an executable and a
+separate argument list, never a shell command. Remote servers use a Streamable
+HTTP endpoint. Install a local server's required runtime separately; Assistant
+does not download or execute imported packages automatically.
+
+Each server's Add/Edit dialog includes tool inactivity, tool absolute, and
+connection/discovery timeouts. Defaults are 120, 600, and 30 seconds respectively;
+the initial compatibility probe is capped at five seconds. Progress can extend
+the inactivity timeout but never the absolute limit. Servers that do not report
+progress must complete within the inactivity timeout. Increase these limits for
+slow tools; calls are never automatically replayed after a timeout.
+
+The corresponding JSON server settings are `timeout`, `max_timeout`,
+`connection_timeout` (all in seconds), and `reset_timeout_on_progress` (default
+`true`). These control MCP requests, independently of timeout arguments accepted
+by individual tools. Existing `timeout` settings remain the tool inactivity limit.
+Commands are resolved using the editor's PATH, which may differ from a login
+terminal when Pragtical is launched from the desktop. Use an absolute executable
+path for servers installed outside that PATH.
+
+Managed user definitions are saved in `USERDIR/assistant/mcp.json`. Project
+definitions use `.pragtical/assistant/mcp.json`; the manager offers a scope
+selector. Lua settings can also supply `config.plugins.assistant.mcp.servers`.
+Conflicting names are reported instead of silently replacing user definitions.
+Disable all host-managed MCP tools with `config.plugins.assistant.mcp.enabled`.
+
+Credentials use `env_from_env` or `headers_from_env` mappings from variable/header
+names to environment variable names. For Authorization, the environment variable
+must contain the complete header value, including `Bearer` when required.
+Literal credentials are not accepted in imported JSON. OAuth sign-in is not
+implemented yet; use an environment-backed credential for protected endpoints.
+
+HTTP and Anthropic agents can discover MCP tools, resources, templates, and
+prompts. Discovery returns complete tool schemas in its result without changing
+the provider's top-level tool list. All discovered tools run through the fixed
+`mcp_call_tool` dispatcher using their server, name, and arguments. Choose Allow
+for a single call, or Allow for session to approve all operations on that call's MCP
+server for the open conversation. This includes writes and code execution;
+other servers remain unapproved. Session grants are not saved and expire when
+the conversation closes or the server configuration changes. Each conversation
+must separately trust a server before it starts or connects. Local processes
+run with the editor user's access, not a sandbox.
+Closing the conversation closes its server connections and processes.
+
+The client supports modern 2026-07-28 MCP and initialization-based servers,
+over stdio or Streamable HTTP. Deprecated HTTP+SSE endpoints are not supported.
+Codex and ACP/Copilot continue to use their providers' native MCP configuration;
+Assistant does not duplicate or modify those provider-managed servers.
 
 ## Optional Browser Search
 
@@ -240,6 +309,7 @@ its capabilities.
 ### Main Commands
 
 - `assistant:configure`
+- `assistant:mcp-servers`
 - `assistant:browser-search-setup`
 - `assistant:new-conversation`
 - `assistant:select-agent-new-conversation`

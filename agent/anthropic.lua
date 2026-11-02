@@ -1,6 +1,6 @@
 local common = require "core.common"
 local json = require "core.json"
-local history_normalizer = require "plugins.assistant.history_normalizer"
+local jsonutil = require "plugins.assistant.jsonutil"
 local Agent = require "plugins.assistant.agent"
 local Models = require "plugins.assistant.agent.anthropic_models"
 
@@ -12,7 +12,14 @@ local Models = require "plugins.assistant.agent.anthropic_models"
 ---@field messages_provider string
 ---@field messages_models table<string, table>|nil
 ---@field anthropic_version string|nil
+---@field cache_retention "none"|"short"|"long"
 local Anthropic = Agent:extend()
+
+local function cache_retention(value)
+  assert(value == "none" or value == "short" or value == "long",
+    "Anthropic cache_retention must be none, short, or long")
+  return value
+end
 
 ---Create a new instance.
 ---@param options table|nil
@@ -52,12 +59,35 @@ function Anthropic:new(options)
   self.messages_metadata_overrides = custom_metadata
   self.messages_context_explicit = options.options and options.options.context ~= nil
   self.anthropic_version = options.anthropic_version or "2026-10-21"
+  self.cache_retention = cache_retention(options.cache_retention == nil and "short" or options.cache_retention)
 end
 
 ---@param conf table
 function Anthropic:configure_provider(conf)
   self.anthropic_version = conf.anthropic_version or self.anthropic_version
+  if conf.cache_retention ~= nil then
+    self.cache_retention = cache_retention(conf.cache_retention)
+  end
   Models.select(self)
+end
+
+---Automatic caching is opt-in for compatible endpoints, never DeepSeek.
+---@return table|nil
+function Anthropic:conversation_cache_control()
+  if self.messages_provider ~= "anthropic" or self.cache_retention == "none" then return nil end
+  local supported = self.capabilities.automatic_prompt_caching
+  if supported == nil then
+    local endpoint = self.endpoint or ""
+    local url = endpoint
+    if not endpoint:match("^https?://") then
+      if endpoint:sub(1, 1) ~= "/" then endpoint = "/" .. endpoint end
+      url = (self.base_url or ""):gsub("/+$", "") .. endpoint
+    end
+    supported = url == "https://api.anthropic.com/v1/messages"
+      or url == "https://api.anthropic.com:443/v1/messages"
+  end
+  if supported ~= true then return nil end
+  return { type = "ephemeral", ttl = self.cache_retention == "long" and "1h" or nil }
 end
 
 ---@param name string
@@ -167,7 +197,7 @@ function Anthropic:generate_tools_info(selected)
     table.insert(result, {
       name = name,
       description = tool.description or "",
-      input_schema = input_schema
+      input_schema = tool.input_schema or input_schema
     })
   end
   return #result > 0 and result or nil
@@ -531,6 +561,7 @@ function Anthropic:build_payload(conversation)
   local tools = self:has_capability("tool_calling")
     and self:generate_tools_info(self:tool_names_for_mode(conversation))
   if tools then payload.tools = tools end
+  payload.cache_control = self:conversation_cache_control()
   return Models.configure_request(self, payload, "conversation")
 end
 
@@ -660,7 +691,7 @@ function Anthropic:parse_tool_calls(result)
   for _, block in ipairs(content) do
     if type(block) == "table" and block.type == "tool_use" and block.name then
       local args = block.input or {}
-      local args_text = json.encode(args)
+      local args_text = jsonutil.encode(args)
       table.insert(calls, {
         id = block.id,
         name = block.name,
@@ -686,7 +717,8 @@ end
 function Anthropic:parse_usage(result)
   if type(result) ~= "table" then return nil end
   local usage = result.usage
-  if usage == nil and (result.input_tokens or result.output_tokens) then
+  if usage == nil and (result.input_tokens or result.output_tokens
+    or result.cache_creation_input_tokens or result.cache_read_input_tokens) then
     usage = result
   end
   if type(usage) ~= "table" then return nil end
@@ -694,7 +726,7 @@ function Anthropic:parse_usage(result)
   local output = usage.output_tokens
   local cache_creation = usage.cache_creation_input_tokens
   local cache_read = usage.cache_read_input_tokens
-  if not (input or output) then return nil end
+  if not (input or output or cache_creation or cache_read) then return nil end
   local total_input = (input or 0) + (cache_creation or 0) + (cache_read or 0)
   return {
     input_tokens = input,
@@ -744,11 +776,9 @@ end
 ---Format tool result as a tool_result content block in a user message.
 ---@param call table
 ---@param result any
----@param options table|nil
 ---@return table
-function Anthropic:tool_result_provider_message(call, result, options)
-  local compact = not (options and options.compact == false)
-  local content = compact and self:compact_tool_result(call, result) or self:tool_result_text(result)
+function Anthropic:tool_result_provider_message(call, result)
+  local content = self:tool_result_text(result)
   return {
     role = "user",
     content = {

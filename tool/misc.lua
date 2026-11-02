@@ -27,7 +27,7 @@ end
 ---@param selected_names string[]?
 ---@return boolean ok
 ---@return string result
-function misctools.tool_catalog(category, selected_names)
+function misctools.tool_catalog(category, selected_names, tools)
   category = context.optional_text(category) and tostring(category):lower() or nil
   local selected
   if type(selected_names) == "table" then
@@ -78,10 +78,15 @@ function misctools.tool_catalog(category, selected_names)
       { "time", "time(utc_offset?) - return current system time" }
     }
   }
-  local order = { "web", "files", "edit", "shell", "git", "memory", "interaction" }
+  groups.mcp = {}
+  for name in pairs(tools or {}) do
+    if name:match("^mcp_") then groups.mcp[#groups.mcp + 1] = { name, name .. " - approved MCP integration" } end
+  end
+  table.sort(groups.mcp, function(a, b) return a[1] < b[1] end)
+  local order = { "web", "files", "edit", "shell", "git", "memory", "interaction", "mcp" }
   if not rawget(_G, "net") then
     groups.web = nil
-    order = { "files", "edit", "shell", "git", "memory", "interaction" }
+    order = { "files", "edit", "shell", "git", "memory", "interaction", "mcp" }
   end
   local lines = {
     "Available assistant tools are grouped below."
@@ -174,14 +179,14 @@ misctools.tools = {
       return {
         callback = function(category)
           local selected = agent.tool_names_for_mode and agent:tool_names_for_mode(agent._assistant_tool_conversation)
-          return facade.tool_catalog(category, selected)
+          return facade.tool_catalog(category, selected, agent.tools)
         end
       }
     end,
     description = "List available assistant tool groups and tool names when a needed tool schema is not currently visible.",
     read_only = true,
     params = {
-      { name = "category", description = "Optional category: web, files, edit, shell, git, memory, interaction.", type = "string", required = false }
+      { name = "category", description = "Optional category: web, files, edit, shell, git, memory, interaction, mcp.", type = "string", required = false }
     }
   }),
   Tool:new({

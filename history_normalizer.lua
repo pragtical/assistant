@@ -1,5 +1,3 @@
-local jsonutil = require "plugins.assistant.jsonutil"
-
 ---Provider-history repair utilities.
 ---
 ---These functions keep tool-call ordering valid for chat-completions and
@@ -193,29 +191,6 @@ function normalizer.contains_omitted_tool_argument(value)
     if normalizer.contains_omitted_tool_argument(item) then return true end
   end
   return false
-end
-
----Handle encode summary arguments.
----@param call_name string
----@param arguments table
----@return string
-function normalizer.encode_summary_arguments(call_name, arguments)
-  arguments = type(arguments) == "table" and arguments or {}
-  local path = arguments.path or arguments.file or arguments.filename
-  local bytes = 0
-  for _, key in ipairs({ "contents", "content", "file_content", "new_content", "patch", "text" }) do
-    if type(arguments[key]) == "string" and #arguments[key] > bytes then
-      bytes = #arguments[key]
-    end
-  end
-  return jsonutil.encode({
-    prior_tool_call_summary = string.format(
-      "Historical `%s` call had large content omitted from provider history.",
-      tostring(call_name or "tool")
-    ),
-    path = path,
-    omitted_content_bytes = bytes > 0 and bytes or nil
-  })
 end
 
 return normalizer

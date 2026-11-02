@@ -330,29 +330,6 @@ function context.limited(text, limit)
   return output
 end
 
----Compact provider text result.
----@param result any
----@param label string
----@return string
-function context.compact_provider_text_result(result, label)
-  result = tostring(result or "")
-  local limit = 48000
-  if #result <= limit then return result end
-  local head = result:sub(1, 32000)
-  local tail = result:sub(-8000)
-  return table.concat({
-    tostring(label or "tool result") .. " compacted for provider context",
-    "bytes: " .. tostring(#result),
-    "hash: " .. context.hash_text(result),
-    "",
-    head,
-    "",
-    string.format("... omitted %d bytes from tool result ...", math.max(0, #result - #head - #tail)),
-    "",
-    tail
-  }, "\n")
-end
-
 ---Handle project relative.
 function context.project_relative(path)
   local root = context.project_root_for(path)

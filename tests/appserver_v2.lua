@@ -205,6 +205,9 @@ test.describe("Codex app-server v2 integration", function()
   test.it("forwards memories and custom instructions without duplicating AGENTS or runtime context", function()
     local agent = Codex()
     local conversation = Conversation(agent, core.root_project().path)
+    test.equal(agent:appserver_instructions(conversation):find("You are Pragma", 1, true), nil)
+    conversation.messages[1].message = "MANUALLY_EDITED_SYSTEM_MARKER"
+    test.ok(agent:appserver_instructions(conversation):find("MANUALLY_EDITED_SYSTEM_MARKER", 1, true))
     conversation.project_instructions = "AGENTS_MARKER"
     conversation.messages = { { role = "system", message = agent:get_role_message(conversation.project_dir, conversation.project_instructions) },
       { role = "system", message = "CUSTOM_MARKER" }, { role = "user", message = "RUNTIME_MARKER", meta = { provider_only = true } } }

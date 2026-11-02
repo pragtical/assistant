@@ -1,12 +1,15 @@
 package.path = "./?.lua;./?/init.lua;" .. package.path
 
 for _, name in ipairs({ "web.browser", "web.runtime", "web.setup", "web.sha256", "ui.websearchsetup", "agent.anthropic_models",
+  "mcp.config", "mcp.client", "mcp.protocol", "mcp.legacy", "mcp.stdio", "mcp.http", "mcp.catalog", "mcp.auth", "mcp.tools", "mcp.headers", "ui.mcpservers", "ui.mcpserverdialog",
   "backend.acp_elicitation", "backend.appserver_session", "ui.codexcontrols", "ui.acpinteraction", "ui.acpconfigdialog" }) do
   local module_name = name
   package.preload["plugins.assistant." .. module_name] = function()
     return dofile((module_name:gsub("%.", "/")) .. ".lua")
   end
 end
+
+package.preload["plugins.assistant.mcp"] = function() return dofile("mcp/init.lua") end
 
 local assistant_test_temp_counter = 0
 

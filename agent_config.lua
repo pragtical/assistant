@@ -14,6 +14,7 @@ local config = require "core.config"
 ---@field keep_alive? string Provider keep-alive value for capable agents.
 ---@field reasoning_effort? "none"|"low"|"medium"|"high"|"max" Agent reasoning effort.
 ---@field strict_tools? boolean Enable provider strict tool-schema validation when supported.
+---@field cache_retention? "none"|"short"|"long" Anthropic conversation cache lifetime.
 
 local agent_config = {}
 
@@ -70,7 +71,8 @@ local DEFAULTS = {
   anthropic = {
     model = "claude-sonnet-5-5",
     base_url = "https://api.anthropic.com",
-    api_key_env = "ANTHROPIC_API_KEY"
+    api_key_env = "ANTHROPIC_API_KEY",
+    cache_retention = "short"
   },
   deepseek = {
     model = "deepseek-flash",
@@ -170,6 +172,10 @@ local AGENT_SPECS = {
       { label = "Base URL", path = "base_url", type = "string", default = DEFAULTS.anthropic.base_url },
       { label = "API Key Environment", path = "api_key_env", type = "string", default = DEFAULTS.anthropic.api_key_env },
       { label = "API Key", path = "api_key", type = "string" },
+      { label = "Cache Retention", path = "cache_retention", type = "selection",
+        default = DEFAULTS.anthropic.cache_retention,
+        values = { { "Off", "none" }, { "Short (5 minutes)", "short" }, { "Long (1 hour)", "long" } },
+        description = "Conversation prompt caching on supported endpoints. One-hour retention has higher cache-write costs." },
       { label = "Reasoning Effort", path = "reasoning_effort", type = "selection", values = MESSAGES_REASONING_VALUES }
     }
   },

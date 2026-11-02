@@ -48,6 +48,18 @@ function tools.approval_key(name)
   return name
 end
 
+---Check or grant conversation approval, allowing tools to own transient scopes.
+function tools.session_approval(agent, conversation, call, grant)
+  local name = agent.resolve_tool_name and agent:resolve_tool_name(call.name) or call.name
+  local spec = agent.tools[name] or {}
+  if spec.allow_session_approval == false then return false end
+  if spec.session_approval then return spec.session_approval(call, grant, conversation) end
+  if grant then
+    return conversation.approve_tool and conversation:approve_tool(tools.approval_key(name)) or false
+  end
+  return conversation.tool_approved and conversation:tool_approved(tools.approval_key(name)) or false
+end
+
 function tools.approval_details(name)
   local conf = require("core.config").plugins.assistant or {}
   if (name == "web_fetch" or name == "web_find") and conf.web_search_provider == "browser" then

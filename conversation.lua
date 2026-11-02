@@ -33,6 +33,7 @@ local Object = require "core.object"
 ---@field project_instructions string|nil
 ---@field memories table[]
 ---@field context_snapshot table|nil
+---@field instruction_context table|nil Last-sent assistant and project instruction text.
 ---@field environment_context table|nil
 ---@field super core.object
 local Conversation = Object:extend()
@@ -47,6 +48,7 @@ Conversation.MEMORIES_INDEX = "memories_index.lua"
 
 local VALID_ROLES = {
   system = true,
+  developer = true,
   assistant = true,
   user = true,
   activity = true,
@@ -798,6 +800,19 @@ function Conversation.delete_memory(project_dir, id)
   return false
 end
 
+local function append_instruction_context(conversation, role, source, text)
+  local entry = { role = role, message = text, created_at = now(), meta = {
+    contextual = true, provider_only = true, instruction_context = source
+  } }
+  table.insert(conversation.messages, entry)
+end
+
+local function project_context(text, replacement)
+  if text == "" then return "Project AGENTS.md update:\nThe previously provided AGENTS.md instructions no longer apply." end
+  return "Project AGENTS.md instructions:\n"
+    .. (replacement and "These instructions replace all previously provided AGENTS.md instructions.\n\n" or "") .. text
+end
+
 ---Create a new instance.
 ---@param agent assistant.Agent|nil
 ---@param project_dir string|nil
@@ -829,7 +844,13 @@ function Conversation:new(agent, project_dir)
     and agent:context_snapshot(self.project_dir, self.project_instructions)
     or nil
   if agent and agent.get_role_message then
-    self:add("system", agent:get_role_message(self.project_dir, self.project_instructions), { autosave = false })
+    local base = agent:get_role_message(self.project_dir)
+    self:add("system", base, { autosave = false, meta = { assistant_base_context = true } })
+    local host_context = agent.backend == "http" or agent.backend == "anthropic"
+    self.instruction_context = { version = 1, assistant = base, project = host_context and self.project_instructions or "" }
+    if self.instruction_context.project ~= "" then
+      append_instruction_context(self, "user", "project", project_context(self.instruction_context.project, false))
+    end
   end
   self:refresh_environment_context(agent, { force = true, autosave = false })
 end
@@ -839,29 +860,22 @@ function Conversation:touch()
   self.updated_at = now()
 end
 
----Handle snapshots equal.
-local function snapshots_equal(left, right)
-  if type(left) ~= "table" or type(right) ~= "table" then return false end
-  if left.agent ~= right.agent
-    or left.model ~= right.model
-    or left.project_dir ~= right.project_dir
-  then
-    return false
-  end
-  local left_fragments = left.fragments or {}
-  local right_fragments = right.fragments or {}
-  if #left_fragments ~= #right_fragments then return false end
-  for index, left_fragment in ipairs(left_fragments) do
-    local right_fragment = right_fragments[index]
-    if not right_fragment
-      or left_fragment.id ~= right_fragment.id
-      or left_fragment.bytes ~= right_fragment.bytes
-      or left_fragment.hash ~= right_fragment.hash
-    then
-      return false
+---Only migrate generated legacy prompts whose saved fragments still match.
+local function matches_legacy_context(text, snapshot)
+  local fragments = snapshot and snapshot.fragments or {}
+  if #fragments == 0 then return false end
+  local position = 1
+  for index, fragment in ipairs(fragments) do
+    if type(fragment.bytes) ~= "number" then return false end
+    local content = text:sub(position, position + fragment.bytes - 1)
+    if require("plugins.assistant.tool_context").hash_text(content) ~= fragment.hash then return false end
+    position = position + fragment.bytes
+    if index < #fragments then
+      if text:sub(position, position + 1) ~= "\n\n" then return false end
+      position = position + 2
     end
   end
-  return true
+  return position == #text + 1
 end
 
 ---Handle environment snapshots equal.
@@ -890,7 +904,8 @@ function Conversation:refresh_context(agent)
   local project_instructions = Conversation.read_project_instructions(self.project_dir)
   local memories = Conversation.list_memories(self.project_dir)
   local snapshot = agent:context_snapshot(self.project_dir, project_instructions)
-  local role_message = agent:get_role_message(self.project_dir, project_instructions)
+  local role_message = agent:get_role_message(self.project_dir)
+  local project = project_instructions or ""
   local current_system_message
   for _, message in ipairs(self.messages or {}) do
     if message.role == "system" then
@@ -898,35 +913,46 @@ function Conversation:refresh_context(agent)
       break
     end
   end
-  if snapshots_equal(self.context_snapshot, snapshot)
-    and current_system_message
-    and current_system_message.message == role_message
-  then
-    self.project_instructions = project_instructions
-    self.memories = memories
-    self.context_snapshot = snapshot
-    return false
+  local previous = self.instruction_context
+  if not current_system_message then previous = nil end
+  local changed = false
+  if not previous then
+    -- One-time transition from sessions that embedded AGENTS.md in the base prompt.
+    local had_project = false
+    for _, fragment in ipairs(self.context_snapshot and self.context_snapshot.fragments or {}) do
+      if fragment.id == "project_instructions" then had_project = true end
+    end
+    if current_system_message and matches_legacy_context(current_system_message.message, self.context_snapshot) then
+      current_system_message.message = role_message
+      current_system_message.meta = current_system_message.meta or {}
+      current_system_message.meta.assistant_base_context = true
+    elseif not current_system_message then
+      table.insert(self.messages, 1, { role = "system", message = role_message, created_at = now(),
+        meta = { assistant_base_context = true } })
+    end
+    previous = { assistant = role_message, project = "" }
+    if project ~= "" or had_project then
+      append_instruction_context(self, "user", "project", project_context(project, had_project))
+      previous.project = project
+    end
+    changed = true
   end
-
+  if previous.assistant ~= role_message then
+    append_instruction_context(self, agent:instruction_context_role(), "assistant",
+      "Assistant instruction update:\nThese instructions replace previous plugin-provided assistant guidance, not project AGENTS.md instructions.\n\n"
+        .. (role_message ~= "" and role_message or "The previously provided assistant guidance no longer applies."))
+    changed = true
+  end
+  if previous.project ~= project then
+    append_instruction_context(self, "user", "project", project_context(project, true))
+    changed = true
+  end
   self.project_instructions = project_instructions
   self.memories = memories
   self.context_snapshot = snapshot
-  for _, message in ipairs(self.messages or {}) do
-    if message.role == "system" then
-      message.message = role_message
-      self:touch()
-      self:save()
-      return true
-    end
-  end
-  table.insert(self.messages, 1, {
-    role = "system",
-    message = role_message,
-    created_at = now()
-  })
-  self:touch()
-  self:save()
-  return true
+  self.instruction_context = { version = 1, assistant = role_message, project = project }
+  if changed then self:touch(); self:save() end
+  return changed
 end
 
 ---Refresh runtime environment context.
@@ -1115,6 +1141,24 @@ function Conversation:matches_compaction_snapshot(snapshot)
   return true
 end
 
+---Render task state for checkpoint creation, never for a live request prefix.
+local function checkpoint_plan(plan)
+  if type(plan) ~= "table" or type(plan.items) ~= "table" then return nil, false end
+  local lines, unfinished = { "### Task Plan At Checkpoint" }, false
+  if type(plan.explanation) == "string" and plan.explanation ~= "" then
+    lines[#lines + 1] = plan.explanation
+  end
+  for _, item in ipairs(plan.items) do
+    if type(item) == "table" and type(item.step) == "string" then
+      local status = tostring(item.status or "pending")
+      if status ~= "completed" then unfinished = true end
+      lines[#lines + 1] = string.format("- %s %s (%s)", status == "completed" and "[x]" or "[ ]", item.step, status)
+    end
+  end
+  if #plan.items == 0 then return nil, false end
+  return table.concat(lines, "\n"), unfinished
+end
+
 ---Handle record local compaction.
 ---@param summary string
 ---@param metadata table|nil
@@ -1133,9 +1177,12 @@ function Conversation:record_local_compaction(summary, metadata)
       bytes = bytes + #message.message
     end
   end
+  local plan, unfinished = checkpoint_plan(self.assistant_plan)
+  if unfinished then summary = summary .. "\n\n" .. plan end
   self.local_compaction = {
     version = 3,
     summary = tostring(summary or ""),
+    plan_snapshot_captured = true,
     created_at = now(),
     message_count = cutoff,
     source_message_count = metadata.source_message_count or cutoff,
@@ -1175,6 +1222,8 @@ function Conversation:to_compaction_markdown()
   if compaction and compaction.summary and compaction.summary ~= "" then
     parts[#parts + 1] = "## Previous checkpoint\n\n" .. compaction.summary
   end
+  local plan = checkpoint_plan(self.assistant_plan)
+  if plan then parts[#parts + 1] = "## Latest task plan state\n\n" .. plan end
   local count = #self.messages
   for index = 1, count do
     local message = self.messages[index]
@@ -1231,33 +1280,6 @@ function Conversation:context_used()
   return tonumber(self.usage and self.usage.total_tokens)
 end
 
----Handle active plan message.
-local function active_plan_message(plan)
-  if type(plan) ~= "table" or type(plan.items) ~= "table" then return nil end
-  local has_open_item = false
-  local lines = {
-    "Current task plan.",
-    "This plan is still active; continue using it as task state until every item is completed.",
-    "Before your final response, if the task is complete, call update_plan with every item marked completed."
-  }
-  if type(plan.explanation) == "string" and plan.explanation ~= "" then
-    table.insert(lines, "")
-    table.insert(lines, plan.explanation)
-  end
-  table.insert(lines, "")
-  for _, item in ipairs(plan.items) do
-    if type(item) == "table" and type(item.step) == "string" then
-      local status = tostring(item.status or "pending")
-      if status ~= "completed" then has_open_item = true end
-      local marker = status == "completed" and "[x]" or "[ ]"
-      local suffix = status == "in_progress" and " (in progress)" or ""
-      table.insert(lines, string.format("- %s %s%s", marker, item.step, suffix))
-    end
-  end
-  if not has_open_item then return nil end
-  return table.concat(lines, "\n")
-end
-
 ---Handle message to markdown.
 ---@param msg table
 ---@return string|nil
@@ -1305,6 +1327,11 @@ function Conversation:to_provider_messages()
   local cutoff = compaction and tonumber(compaction.message_count)
   local retained = {}
   for _, index in ipairs(compaction and compaction.retained_user_message_indexes or {}) do retained[index] = true end
+  local checkpoint_instructions = {}
+  for index = 1, math.min(cutoff or 0, #self.messages) do
+    local source = self.messages[index].meta and self.messages[index].meta.instruction_context
+    if source then checkpoint_instructions[source] = index end
+  end
   local assistant_before_tool_call = {}
   for i, msg in ipairs(self.messages) do
     if msg.role == "assistant"
@@ -1323,6 +1350,8 @@ function Conversation:to_provider_messages()
     local include = true
     if cutoff and msg.role ~= "system" and i <= cutoff then
       include = retained[i] == true and msg.role == "user" and not (msg.meta and msg.meta.provider_only)
+      local source = msg.meta and msg.meta.instruction_context
+      if source then include = checkpoint_instructions[source] == i end
     end
     if msg.meta and msg.meta.environment_context then
       include = true
@@ -1395,20 +1424,6 @@ function Conversation:to_provider_messages()
         .. "and verify current files before relying on summarized file contents.\n\n" .. compaction.summary
     })
   end
-  local plan_message = active_plan_message(self.assistant_plan)
-  if plan_message then
-    local insert_at = #messages + 1
-    for i, msg in ipairs(messages) do
-      if msg.role ~= "system" then
-        insert_at = i
-        break
-      end
-    end
-    table.insert(messages, insert_at, {
-      role = "system",
-      content = plan_message
-    })
-  end
   return messages
 end
 
@@ -1440,6 +1455,7 @@ function Conversation:to_state()
     project_instructions_loaded = self.project_instructions ~= nil,
     memories_loaded = #self.memories,
     context_snapshot = self.context_snapshot,
+    instruction_context = self.instruction_context,
     environment_context = self.environment_context
   }
 end
@@ -1460,6 +1476,13 @@ function Conversation.from_state(state)
   conversation.collaboration_mode = state.collaboration_mode
   conversation.local_compaction = state.local_compaction
   conversation.assistant_plan = state.assistant_plan
+  local checkpoint = conversation.local_compaction
+  if checkpoint and not checkpoint.plan_snapshot_captured then
+    -- Older checkpoints relied on live plan injection; freeze that state once.
+    local plan, unfinished = checkpoint_plan(conversation.assistant_plan)
+    if unfinished then checkpoint.summary = tostring(checkpoint.summary or "") .. "\n\n" .. plan end
+    checkpoint.plan_snapshot_captured = true
+  end
   conversation.codex_thread_id = state.codex_thread_id
   conversation.acp_session_id = state.acp_session_id
   conversation.options = state.options or {}
@@ -1473,6 +1496,7 @@ function Conversation.from_state(state)
   conversation.project_instructions = Conversation.read_project_instructions(conversation.project_dir)
   conversation.memories = Conversation.list_memories(conversation.project_dir)
   conversation.context_snapshot = state.context_snapshot
+  conversation.instruction_context = state.instruction_context
   conversation.environment_context = state.environment_context
   return conversation
 end

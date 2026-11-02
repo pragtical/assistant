@@ -6,15 +6,6 @@ local Tool = require "plugins.assistant.tool"
 ---@class assistant.tool.process
 local processtools = {}
 
----Compact compact.
----@param label string
----@return fun(_: assistant.Tool, result: string): string
-local function compact(label)
-  return function(_, result)
-    return context.compact_provider_text_result(result, label)
-  end
-end
-
 ---Return display text for a process/session tool call.
 ---@param call table|nil
 ---@return string
@@ -291,7 +282,6 @@ processtools.tools = {
   Tool:new({
     name = "exec_command",
     callback = processtools.exec_command,
-    compact_result = compact("command output"),
     activity_label = function() return "Running command" end,
     compact_activity_markdown = process_compact_activity,
     description = "Runs a command in a loaded project root, returning output or a session_id for ongoing interaction.",
@@ -325,7 +315,6 @@ processtools.tools = {
   Tool:new({
     name = "write_stdin",
     callback = processtools.write_stdin,
-    compact_result = compact("command output"),
     activity_label = function() return "Running command" end,
     compact_activity_markdown = process_compact_activity,
     description = "Writes characters to an existing exec_command session and returns recent output.",
@@ -340,7 +329,6 @@ processtools.tools = {
   Tool:new({
     name = "exec_status",
     callback = processtools.exec_status,
-    compact_result = compact("command output"),
     activity_label = function() return "Running command" end,
     compact_activity_markdown = process_compact_activity,
     description = "Poll an existing exec_command session and return recent output.",
@@ -354,7 +342,6 @@ processtools.tools = {
   Tool:new({
     name = "send_eof",
     callback = processtools.send_eof,
-    compact_result = compact("command output"),
     activity_label = function() return "Running command" end,
     compact_activity_markdown = process_compact_activity,
     description = "Close stdin for an existing exec_command session and return recent output.",
@@ -368,7 +355,6 @@ processtools.tools = {
   Tool:new({
     name = "interrupt_exec",
     callback = processtools.interrupt_exec,
-    compact_result = compact("command output"),
     activity_label = function() return "Running command" end,
     compact_activity_markdown = process_compact_activity,
     description = "Interrupt an existing exec_command session and return recent output.",
@@ -382,7 +368,6 @@ processtools.tools = {
   Tool:new({
     name = "close_exec",
     callback = processtools.close_exec,
-    compact_result = compact("command output"),
     activity_label = function() return "Running command" end,
     compact_activity_markdown = process_compact_activity,
     description = "Terminate an existing exec_command session and return recent output.",

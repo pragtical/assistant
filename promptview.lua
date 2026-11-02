@@ -644,6 +644,9 @@ function PromptView:new(options)
 
   self:set_size(600, 500)
   self:show()
+  require("plugins.assistant.mcp").attach(self.conversation, self.agent,
+    function(request, title, spec) self:enter_interaction("local_ui", request, title, spec); self:refresh_controls() end,
+    function(id) self:clear_interactions(id); self:refresh_controls() end)
   self:prepare_backend()
   self:refresh_collaboration_modes()
 end
@@ -829,6 +832,7 @@ end
 function PromptView:try_close(do_close)
   if self.closed then do_close(); return end
   self.closed = true
+  require("plugins.assistant.mcp").detach(self.conversation)
   self.submit_generation = self.submit_generation + 1
   BrowserSearch.cancel_conversation(self.conversation)
   BrowserSearch.register_view(self.conversation, nil)
@@ -1576,6 +1580,9 @@ end
 function PromptView:dispatch_prompt_turn(text)
   text = tostring(text or "")
   if text == "" then return end
+  require("plugins.assistant.mcp").sync(self.conversation, self.agent,
+    function(request, title, spec) self:enter_interaction("local_ui", request, title, spec); self:refresh_controls() end,
+    function(id) self:clear_interactions(id); self:refresh_controls() end)
   self.submit_generation = (self.submit_generation or 0) + 1
   local generation = self.submit_generation
   self.active_prompt_turn = true

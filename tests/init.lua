@@ -508,17 +508,11 @@ test.describe("assistant plugin init", function()
       callback = function(args)
         return true, "value: " .. tostring(args.value)
       end,
-      compact_result = function()
-        return "compact result"
-      end,
       activity_markdown = function()
         return "**External**: ok"
       end,
       compact_activity_markdown = function()
         return "**External compact**: ok"
-      end,
-      result_is_successful = function()
-        return true
       end
     })
 
@@ -531,10 +525,8 @@ test.describe("assistant plugin init", function()
     test.equal(tool.callback({ value = "abc" }), true)
     local _, result = tool.callback({ value = "abc" })
     test.equal(result, "value: abc")
-    test.equal(tool.compact_result({}, "raw", {}), "compact result")
     test.equal(tool.activity_markdown({}, "completed", nil, {}), "**External**: ok")
     test.equal(tool.compact_activity_markdown({}, "completed", nil, {}), "**External compact**: ok")
-    test.equal(tool.result_is_successful({}, nil, {}), true)
 
     view.conversation.collaboration_mode = "plan"
     test.equal(has_value(view.agent:tool_names_for_mode(view.conversation), "external_test_tool"), true)

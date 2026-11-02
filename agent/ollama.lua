@@ -18,7 +18,6 @@ function Ollama:new(options)
   options.stream_format = options.stream_format or "sse"
   options.model = options.model or "llama3.1"
   options.keep_alive = options.keep_alive or "-1"
-  options.compact_implementation_tools = options.compact_implementation_tools ~= false
   options.model_metadata = common.merge({
     preferred_timeout_ms = 1800000,
     context_window = 16384,

@@ -4,6 +4,41 @@ local json = require "core.json"
 local jsonutil = require "plugins.assistant.jsonutil"
 
 test.describe("assistant json utilities", function()
+  test.it("sorts object keys recursively without reordering arrays", function()
+    local value = { z = { zebra = 1, alpha = 2 }, a = { "z", "a", { b = 2, a = 1 } } }
+    test.equal(jsonutil.encode(value), '{"a":["z","a",{"a":1,"b":2}],"z":{"alpha":2,"zebra":1}}')
+    test.equal(value.a[1], "z")
+    test.equal(value.a[2], "a")
+  end)
+
+  test.it("encodes identical objects equally after rebuilding or loading JSON", function()
+    local first, second = {}, {}
+    local keys = { "z", "a", "schema", "tools", "arguments", "model", "content" }
+    for index, key in ipairs(keys) do first[key] = { z = index, a = key } end
+    for index = #keys, 1, -1 do second[keys[index]] = { a = keys[index], z = index } end
+    local encoded = jsonutil.encode(first)
+    test.equal(jsonutil.encode(second), encoded)
+    test.equal(jsonutil.encode(json.decode(encoded)), encoded)
+  end)
+
+  test.it("keeps pretty output ordered and preserves literal strings and empty arrays", function()
+    local value = { z = jsonutil.empty_array, a = { z = "end", a = json.null } }
+    local compact = jsonutil.encode(value, { literal_strings = true })
+    local pretty = jsonutil.encode(value, { prettify = true, literal_strings = true })
+    test.equal(pretty, json.prettify(compact))
+    test.equal(json.decode(pretty).a.a, json.null)
+    test.ok(pretty:find('"z": []', 1, true))
+    test.equal(jsonutil.encode({ z = 2, a = 1 }, true), json.prettify('{"a":1,"z":2}'))
+  end)
+
+  test.it("rejects invalid keys, sparse arrays and cycles with ordered encoding", function()
+    for _, value in ipairs({ { [true] = 1 }, { [1] = "array", name = "mixed" }, { [1] = "first", [3] = "third" } }) do
+      test.error(function() jsonutil.encode(value) end)
+    end
+    local cycle = {}; cycle.self = cycle
+    test.error(function() jsonutil.encode(cycle) end, "circular reference")
+  end)
+
   test.it("matches core json encoding for request payloads", function()
     local payload = {
       model = "test",
