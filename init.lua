@@ -71,10 +71,8 @@ config.plugins.assistant = common.merge({
   persist_reasoning_content = true,
   raw_markdown_line_wrapping = true,
   generate_conversation_titles = true,
-  stream = false,
+  stream = true,
   request_timeout_ms = 1800000,
-  max_tool_call_rounds = 0,
-  max_repeated_tool_calls = 4,
   send_max_tokens = false,
   send_max_tokens_amount = 65536,
   reasoning_effort = "low",
@@ -88,18 +86,8 @@ config.plugins.assistant = common.merge({
   prompt_height = 140,
   confirm_writes = true,
   allow_any_read_path = false,
+  web_search_tools = false,
   web_search_url = "https://search.brave.com/search",
-  web_search_provider = "http",
-  web_browser_engine = "duckduckgo",
-  web_browser_mode = "visible",
-  web_browser_channel = "chromium",
-  web_browser_node = "",
-  web_browser_url = "",
-  web_browser_selectors = "",
-  web_browser_persist = false,
-  web_browser_timeout_ms = 20000,
-  web_browser_search_delay = 3,
-  web_browser_human_timeout = 300,
   web_search_query_param = "q",
   web_search_results_path = "",
   web_timeout_ms = 10000,
@@ -129,7 +117,7 @@ config.plugins.assistant = common.merge({
       description = "Use Server-Sent Events streaming when supported.",
       path = "stream",
       type = "toggle",
-      default = false
+      default = true
     },
     {
       label = "Allow Any Read Path",
@@ -139,23 +127,15 @@ config.plugins.assistant = common.merge({
       default = false
     },
     {
-      label = "Web Search Provider", path = "web_search_provider", type = "selection", default = "http",
-      description = "Transport for web_search, web_fetch, and web_find. Browser mode reads rendered HTTPS pages using a shared project profile.",
-      values = { { "HTTP", "http" }, { "Browser (optional)", "browser" } },
-      on_apply = function(value)
-        if value == "browser" then
-          -- Settings also invokes on_apply while restoring saved values at startup.
-          local settings = package.loaded["plugins.settings"]
-          if settings and settings.ui then command.perform("assistant:browser-search-setup") end
-        else
-          local browser = package.loaded["plugins.assistant.web.browser"]
-          if browser then browser.stop() end
-        end
-      end
+      label = "Web Search Tools",
+      description = "Expose built-in web_search, web_fetch, and web_find tools to agents. Does not affect MCP tools.",
+      path = "web_search_tools",
+      type = "toggle",
+      default = false
     },
     {
       label = "Web Search URL",
-      description = "Optional HTTP search page or JSON endpoint used by the assistant web_search tool in HTTP mode. Leave empty to disable HTTP web_search.",
+      description = "Optional HTTP search page or JSON endpoint used by the assistant web_search tool. Leave empty to disable web_search.",
       path = "web_search_url",
       type = "string",
       default = "https://search.brave.com/search"
@@ -168,58 +148,20 @@ config.plugins.assistant = common.merge({
       default = "q"
     },
     {
-      label = "Browser Search Setup", type = "button", icon = "S",
-      on_click = "assistant:browser-search-setup"
+      label = "Web Timeout",
+      description = "Timeout in milliseconds for assistant web tools.",
+      path = "web_timeout_ms",
+      type = "number",
+      default = 10000,
+      min = 1000,
+      max = 60000
     },
-    {
-      label = "Browser Search Engine", path = "web_browser_engine", type = "selection", default = "duckduckgo",
-      values = { { "DuckDuckGo", "duckduckgo" }, { "Google", "google" }, { "Bing", "bing" },
-        { "Brave", "brave" }, { "Custom", "custom" } }
-    },
-    {
-      label = "Browser Mode", path = "web_browser_mode", type = "selection", default = "visible",
-      values = { { "Headless", "headless" }, { "Visible", "visible" } }
-    },
-    {
-      label = "Browser Channel", path = "web_browser_channel", type = "selection", default = "chromium",
-      description = "Use full bundled Chromium, or separately installed stable Google Chrome/Microsoft Edge. Each channel has its own project profile. No automatic browser installation or fallback.",
-      values = { { "Bundled Chromium", "chromium" }, { "Google Chrome (installed)", "chrome" }, { "Microsoft Edge (installed)", "msedge" } }
-    },
-    { label = "Browser Node Executable", path = "web_browser_node", type = "string", default = "" },
-    { label = "Custom Browser Search URL", path = "web_browser_url", type = "string", default = "",
-      description = "HTTPS URL containing exactly one {query} placeholder." },
-    { label = "Custom Browser Selectors", path = "web_browser_selectors", type = "string", default = "",
-      description = 'JSON object with rows, title, link, and optional snippet CSS selectors.' },
-    { label = "Persist Dedicated Browser Profiles", path = "web_browser_persist", type = "toggle", default = false,
-      description = "Keep project-isolated browser cookies across helper/editor restarts. May reduce repeated verification; search engines can still require another CAPTCHA. Disabled profiles are temporary." },
-    { label = "Browser Navigation Timeout", path = "web_browser_timeout_ms", type = "number", default = 20000 },
-    { label = "Browser Search Delay (seconds)", path = "web_browser_search_delay", type = "number", default = 3,
-      description = "Minimum interval between browser searches across conversations, from 0 to 60 seconds. Reduces request bursts; does not guarantee fewer CAPTCHAs." },
-    { label = "Browser Verification Timeout (seconds)", path = "web_browser_human_timeout", type = "number", default = 300 },
     {
       label = "Request Timeout",
       description = "Timeout in milliseconds for assistant provider chat requests.",
       path = "request_timeout_ms",
       type = "number",
       default = 1800000
-    },
-    {
-      label = "Max Tool Call Rounds",
-      description = "Maximum model/tool continuation rounds allowed for a single assistant turn. Set to 0 to rely on manual cancellation instead of a round cap.",
-      path = "max_tool_call_rounds",
-      type = "number",
-      default = 0,
-      min = 0,
-      max = 512
-    },
-    {
-      label = "Max Repeated Tool Calls",
-      description = "Maximum identical tool calls allowed in one assistant turn before stopping the turn as a loop.",
-      path = "max_repeated_tool_calls",
-      type = "number",
-      default = 4,
-      min = 1,
-      max = 64
     },
     {
       label = "Send Max Tokens",
@@ -280,15 +222,6 @@ config.plugins.assistant = common.merge({
       type = "number",
       default = 200000,
       min = 0
-    },
-    {
-      label = "Web Timeout",
-      description = "Timeout in milliseconds for assistant web tools.",
-      path = "web_timeout_ms",
-      type = "number",
-      default = 10000,
-      min = 1000,
-      max = 60000
     },
     {
       label = "Debug Logging",
@@ -895,10 +828,6 @@ command.add(nil, {
     local Servers = require "plugins.assistant.ui.mcpservers"
     core.root_view:get_active_node():add_view(Servers())
   end,
-  ["assistant:browser-search-setup"] = function()
-    local Setup = require "plugins.assistant.ui.websearchsetup"
-    core.root_view:get_active_node():add_view(Setup())
-  end,
   ["assistant:configure"] = function()
     local settings = package.loaded["plugins.settings"]
     if settings and settings.show_config then
@@ -1110,8 +1039,7 @@ core.menu_view:register({ "tools" }, {
       { id = "cancel", text = "Cancel Response", command = "assistant-conversation:cancel" },
       core.menu_view.DIVIDER,
       { id = "configure-assistant", text = "Configure Assistant...", command = "assistant:configure" },
-      { id = "mcp-servers", text = "MCP Servers...", command = "assistant:mcp-servers" },
-      { id = "browser-search-setup", text = "Browser Search Setup...", command = "assistant:browser-search-setup" }
+      { id = "mcp-servers", text = "MCP Servers...", command = "assistant:mcp-servers" }
     }
   }
 }, "assistant")
@@ -1135,21 +1063,14 @@ keymap.add {
   ["ctrl+down"] = "assistant-conversation:next-prompt"
 }
 
-if not core._assistant_browser_exit_hook then
-  core._assistant_browser_exit_hook = true
+if not core._assistant_mcp_exit_hook then
+  core._assistant_mcp_exit_hook = true
   local previous_exit = core.exit
   core.exit = function(quit_fn, force)
     previous_exit(function()
       local mcp = package.loaded["plugins.assistant.mcp"]
       if mcp then mcp.close() end
-      local browser = package.loaded["plugins.assistant.web.browser"]
-      if not browser or browser.is_stopped() then quit_fn(); return end
-      browser.shutdown_for_exit()
-      core.add_thread(function()
-        local deadline = system.get_time() + 4
-        while not browser.is_stopped() and system.get_time() < deadline do coroutine.yield(0.01) end
-        quit_fn()
-      end)
+      quit_fn()
     end, force)
   end
 end

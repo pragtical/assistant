@@ -175,25 +175,36 @@ test.describe("assistant plugin init", function()
     test.equal(found_external, true)
   end)
 
-  test.it("does not open browser setup when saved settings are restored", function()
-    local option = find_option(config.plugins.assistant.config_spec, "Web Search Provider")
-    local old_ui, old_perform = settings.ui, command.perform
-    local opened = 0
-    local ok, err = pcall(function()
-      command.perform = function(name)
-        test.equal(name, "assistant:browser-search-setup")
-        opened = opened + 1
-        return true
+  test.it("exposes HTTP web settings without browser setup controls", function()
+    local streaming = find_option(config.plugins.assistant.config_spec, "Stream Responses")
+    test.not_nil(streaming)
+    test.equal(streaming.default, true)
+    local toggle = find_option(config.plugins.assistant.config_spec, "Web Search Tools")
+    test.not_nil(toggle)
+    test.equal(toggle.path, "web_search_tools")
+    test.equal(toggle.type, settings.type.TOGGLE)
+    test.equal(toggle.default, false)
+    test.not_nil(find_option(config.plugins.assistant.config_spec, "Web Search URL"))
+    local web_controls = { "web_search_tools", "web_search_url", "web_search_query_param", "web_timeout_ms" }
+    local first
+    for index, option in ipairs(config.plugins.assistant.config_spec) do
+      if option.path == web_controls[1] then first = index; break end
+    end
+    test.not_nil(first)
+    for offset, path in ipairs(web_controls) do
+      test.equal(config.plugins.assistant.config_spec[first + offset - 1].path, path)
+    end
+    for _, option in ipairs(config.plugins.assistant.config_spec) do
+      if type(option.path) == "string" then
+        test.equal(option.path:match("^web_browser"), nil)
+        test.ok(option.path ~= "web_search_provider")
       end
-      settings.ui = nil
-      option.on_apply("browser")
-      test.equal(opened, 0)
-      settings.ui = {}
-      option.on_apply("browser")
-      test.equal(opened, 1)
-    end)
-    settings.ui, command.perform = old_ui, old_perform
-    assert(ok, err)
+    end
+    test.equal(command.map["assistant:browser-search-setup"], nil)
+    test.equal(package.loaded["plugins.assistant.web.browser"], nil)
+    test.not_nil(command.map["assistant:mcp-servers"])
+    test.equal(find_option(config.plugins.assistant.config_spec, "Max Tool Call Rounds"), nil)
+    test.equal(find_option(config.plugins.assistant.config_spec, "Max Repeated Tool Calls"), nil)
   end)
 
   test.it("exposes per-agent settings as a subconfig", function()

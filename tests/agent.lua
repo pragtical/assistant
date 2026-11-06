@@ -46,6 +46,12 @@ local function without_environment_messages(messages)
 end
 
 test.describe("assistant agent", function()
+  test.before_each(function(ctx)
+    ctx.web_search_tools = config.plugins.assistant.web_search_tools
+  end)
+  test.after_each(function(ctx)
+    config.plugins.assistant.web_search_tools = ctx.web_search_tools
+  end)
   test.it("orders generated Responses arguments without rewriting provider text", function()
     local agent = OpenAI()
     local call = { id = "ordered-call", name = "sample", arguments = { z = 2, a = { z = 1, a = 0 } } }
@@ -1316,6 +1322,11 @@ test.describe("assistant agent", function()
       "Inspect relevant code before changing it",
       "Preserve user changes and unrelated work",
       "Use only tools available in the current request and collaboration mode",
+      "Call advertised tools directly",
+      "Do not make the user discover or name tools for you",
+      "Do not stop after describing what you intend to do or after one successful tool call",
+      "poll a running command using its returned session id",
+      "avoid rereading unchanged files or repeatedly listing catalogs",
       "Ask the user only for missing information or choices that materially affect the work",
       "rather than blindly repeating the same call",
       "reread the current target and rebuild the edit from fresh content",
@@ -1747,7 +1758,8 @@ test.describe("assistant agent", function()
     test.equal(required_for("exec_command").prefix_rule, nil)
   end)
 
-  test.it("sends compact default tool schemas for web requests", function()
+  test.it("sends compact tool schemas when web tools are enabled", function()
+    config.plugins.assistant.web_search_tools = true
     local agent = tools.register_agent_tools(Ollama({ stream = false }))
     local conversation = Conversation(agent, "project")
     conversation:add("user", "give me information from the web about sdl3", { autosave = false })
@@ -1775,8 +1787,53 @@ test.describe("assistant agent", function()
     test.equal(names.run_command, nil)
     test.equal(names.list, true)
     test.equal(names.conversation_history, true)
-    test.equal(#payload.tools <= 23, true)
+    test.equal(names.tool_search, true)
+    test.equal(#payload.tools <= 24, true)
   end)
+
+  for _, provider in ipairs({ "ollama", "openai", "anthropic", "deepseek_anthropic" }) do
+    test.it(provider .. " applies the live web-tool toggle to schemas, discovery and execution", function()
+      local agent = tools.register_agent_tools(require("plugins.assistant.agent." .. provider)())
+      agent:register_tool("mcp__browser__search", { description = "Search using an MCP server",
+        read_only = true, params = {}, callback = function() return true, "MCP available" end })
+      local conversation = Conversation(agent, "project")
+      conversation.save = function() end
+      agent._assistant_tool_conversation = conversation
+      local calls = 0
+      agent.tools.web_search.callback = function() calls = calls + 1; return true, "Synthetic search" end
+      for _, enabled in ipairs({ "unset", false, true, false }) do
+        config.plugins.assistant.web_search_tools = enabled == true
+        if enabled == "unset" then config.plugins.assistant.web_search_tools = nil end
+        for _, mode in ipairs({ "implementation", "plan", "custom" }) do
+          conversation.collaboration_mode = mode
+          local names = {}
+          for _, tool in ipairs(agent:build_payload(conversation).tools or {}) do
+            names[tool.name or tool["function"].name] = true
+          end
+          test.equal(names.web_search, enabled == true and true or nil)
+          test.equal(names.web_fetch, enabled == true and true or nil)
+          test.equal(names.web_find, enabled == true and true or nil)
+          test.equal(names.mcp__browser__search, true)
+          local schema_names = {}
+          for _, tool in ipairs(agent:generate_tools_info() or {}) do
+            schema_names[tool.name or tool["function"].name] = true
+          end
+          test.equal(schema_names.web_search, enabled == true and true or nil)
+          local _, catalog = tools.tool_catalog(nil, agent:tool_names_for_mode(conversation), agent.tools)
+          test.equal(catalog:find("web_search(", 1, true) ~= nil, enabled == true)
+          local ok, result = agent:execute_tool({ name = "tool_search", arguments = { query = "HTTP", limit = 20 } })
+          test.equal(ok, true)
+          for _, found in ipairs(json.decode(result).tools) do
+            if enabled ~= true then test.ok(found.name ~= "web_search" and found.name ~= "web_fetch" and found.name ~= "web_find") end
+          end
+        end
+        local before = calls
+        local ok = agent:execute_tool({ name = "web_search", arguments = { query = "Synthetic" } })
+        test.equal(ok, enabled == true)
+        test.equal(calls - before, enabled == true and 1 or 0)
+      end
+    end)
+  end
 
   test.it("sends all registered tool schemas for file creation requests", function()
     local agent = tools.register_agent_tools(Ollama({ stream = false }))
@@ -1795,7 +1852,7 @@ test.describe("assistant agent", function()
     test.equal(names.write, true)
     test.equal(names.read, true)
     test.equal(names.tool_catalog, nil)
-    test.equal(names.web_search, true)
+    test.equal(names.web_search, nil)
   end)
 
   test.it("filters mutating tools and injects instructions in generic plan mode", function()
@@ -1859,7 +1916,7 @@ test.describe("assistant agent", function()
     test.equal(names.implement_plan, nil)
     test.equal(names.run_command, nil)
     test.equal(names.read, true)
-    test.equal(names.web_search, true)
+    test.equal(names.web_search, nil)
     test.equal(names.tool_catalog, nil)
   end)
 
@@ -1889,7 +1946,7 @@ test.describe("assistant agent", function()
     test.equal(names.write_stdin, true)
     test.equal(names.run_command, nil)
     test.equal(names.read, true)
-    test.equal(names.web_search, true)
+    test.equal(names.web_search, nil)
     test.equal(names.tool_catalog, nil)
   end)
 

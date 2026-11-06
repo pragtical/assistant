@@ -79,8 +79,11 @@ function DeepSeekAnthropic:get_model_metadata_url()
   return self:get_models_url()
 end
 
-function DeepSeekAnthropic:build_compact_payload(conversation)
-  local payload = DeepSeekAnthropic.super.build_compact_payload(self, conversation)
+---@param conversation assistant.Conversation
+---@param source string|nil Optional checkpoint section.
+---@return table
+function DeepSeekAnthropic:build_compact_payload(conversation, source)
+  local payload = DeepSeekAnthropic.super.build_compact_payload(self, conversation, source)
   payload.thinking = { type = "disabled" }
   payload.max_tokens = 4096
   return payload

@@ -20,7 +20,10 @@ local function make_view(context, with_prompt)
   end
   local requests = {}
   local backend = {
-    send = function(_, _, _, callback) context.send_callback = callback end,
+    send = function(_, _, _, callback)
+      context.send_count = (context.send_count or 0) + 1
+      context.send_callback = callback
+    end,
     cancel = function() end,
     generate_conversation_title = function(_, _, _, prompt, callback)
       requests[#requests + 1] = { prompt = prompt, callback = callback }
@@ -65,19 +68,61 @@ test.describe("assistant missing conversation titles", function()
     view:dispatch_prompt_turn("Build a Tetris game")
     test.equal(view:ensure_conversation_title(), false)
     view:cancel()
-    view:update()
     test.equal(#requests, 1)
     requests[1].callback(true, nil, "Interrupted Tetris Work")
     test.equal(view.conversation.title, "Interrupted Tetris Work")
+    test.equal(context.send_count, nil)
   end)
 
   test.test("generates a missing title after a provider error", function(context)
     local view, requests = make_view(context, false)
     view:dispatch_prompt_turn("Build a Tetris game")
+    requests[1].callback(false, "Title service unavailable")
     context.send_callback(false, "HTTP 500")
     view:update()
     test.equal(#requests, 1)
     test.equal(requests[1].prompt, "Build a Tetris game")
+  end)
+
+  test.test("generates the first-prompt title before starting the main request", function(context)
+    local view, requests = make_view(context, false)
+    view:dispatch_prompt_turn("Build a Tetris game")
+    test.equal(#requests, 1)
+    test.equal(context.send_count, nil)
+    test.equal(view.active_prompt_turn, true)
+    requests[1].callback(true, nil, "Build Tetris")
+    test.equal(view.conversation.title, "Build Tetris")
+    test.equal(context.send_count, 1)
+    requests[1].callback(true, nil, "Duplicate")
+    test.equal(context.send_count, 1)
+  end)
+
+  test.test("continues without a title after failure, but never after cancellation", function(context)
+    local view, requests = make_view(context, false)
+    view:dispatch_prompt_turn("Build a Tetris game")
+    requests[1].callback(false, "HTTP 503")
+    test.equal(context.send_count, 1)
+    test.not_nil(view.title_retry_at)
+    view:cancel()
+    context.send_count = nil
+    view.title_retry_at = nil
+    view:dispatch_prompt_turn("Try again")
+    test.equal(#requests, 2)
+    view:cancel()
+    requests[2].callback(false, "request cancelled")
+    test.equal(context.send_count, nil)
+  end)
+
+  test.test("preserves manual titles and queued input while naming the initial prompt", function(context)
+    local view, requests = make_view(context, false)
+    view:dispatch_prompt_turn("Build a Tetris game")
+    view:queue_prompt("Use SDL3 instead")
+    view:rename_conversation("My game")
+    requests[1].callback(true, nil, "Generated title")
+    test.equal(view.conversation.title, "My game")
+    test.equal(context.send_count, 1)
+    test.equal(#view.prompt_queue, 0)
+    test.ok(view.conversation:to_markdown():find("Use SDL3 instead", 1, true))
   end)
 
   test.test("does not duplicate an in-flight request or overwrite a manual title", function(context)

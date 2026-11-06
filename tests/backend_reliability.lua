@@ -11,6 +11,7 @@ local Anthropic = require "plugins.assistant.agent.anthropic"
 local HttpBackend = require "plugins.assistant.backend.http"
 local AnthropicBackend = require "plugins.assistant.backend.anthropic"
 local tools = require "plugins.assistant.tools"
+local permission = require "plugins.assistant.permission"
 
 local function event(kind, data)
   return (kind and ("event: " .. kind .. "\n") or "")
@@ -19,7 +20,9 @@ end
 
 test.describe("backend reliability", function()
   local old_config, old_request, old_post, root
+  local old_add_thread, old_add_background_thread
   test.before_each(function()
+    old_add_thread, old_add_background_thread = core.add_thread, core.add_background_thread
     old_config, old_request, old_post = config.plugins.assistant, http.request, http.post
     config.plugins.assistant = common.merge({}, old_config)
     config.plugins.assistant.fetch_model_metadata = false
@@ -30,6 +33,7 @@ test.describe("backend reliability", function()
     common.mkdirp(root)
   end)
   test.after_each(function()
+    core.add_thread, core.add_background_thread = old_add_thread, old_add_background_thread
     config.plugins.assistant, http.request, http.post = old_config, old_request, old_post
     common.rm(root, true)
   end)
@@ -38,6 +42,69 @@ test.describe("backend reliability", function()
     { name = "HTTP", agent = Ollama, backend = HttpBackend },
     { name = "Anthropic", agent = Anthropic, backend = AnthropicBackend }
   } do
+    for _, scenario in ipairs {
+      { name = "polling", tool = "exec_status", repetitions = 6, read_only = true },
+      { name = "retry after failure", tool = "read", repetitions = 2, read_only = true, fail_first = true },
+      { name = "approved writes", tool = "write", repetitions = 2, read_only = false },
+      { name = "Autopilot writes", tool = "write", repetitions = 2, read_only = false, autopilot = true },
+      { name = "revoked Autopilot", tool = "write", repetitions = 2, read_only = false, autopilot = true, revoke = true }
+    } do
+      test.it(provider.name .. " executes explicit identical calls for " .. scenario.name, function()
+        core.add_thread = function(fn) fn(); return "test-thread" end
+        core.add_background_thread = core.add_thread
+        local requests, executions, approvals, response, final_payload = 0, 0, 0, nil, nil
+        local args = scenario.tool == "exec_status" and { session_id = 7 } or { path = "sample.txt" }
+        local agent = provider.agent { stream = false }
+        agent:register_tool(scenario.tool, {
+          params = scenario.tool == "exec_status" and { { name = "session_id", type = "integer" } }
+            or { { name = "path", type = "string" } },
+          read_only = scenario.read_only,
+          callback = function()
+            executions = executions + 1
+            if scenario.fail_first and executions == 1 then return false, "Temporary failure" end
+            return true, "fresh result " .. executions
+          end
+        })
+        http.post = function(_, _, _, options)
+          requests = requests + 1
+          local payload = json.decode(options.body)
+          test.ok(payload.tools and #payload.tools > 0, "Tools must stay available throughout the turn")
+          local result
+          if requests <= scenario.repetitions then
+            result = provider.name == "HTTP" and { choices = { { message = { role = "assistant", tool_calls = {
+              { id = "explicit-" .. requests, type = "function", ["function"] = {
+                name = scenario.tool, arguments = json.encode(args) } }
+            } } } } } or { stop_reason = "tool_use", content = {
+              { type = "tool_use", id = "explicit-" .. requests, name = scenario.tool, input = args }
+            } }
+          else
+            final_payload = options.body
+            result = provider.name == "HTTP" and { choices = { { message = { role = "assistant", content = "Finished" } } } }
+              or { stop_reason = "end_turn", content = { { type = "text", text = "Finished" } } }
+          end
+          options.on_done(true, nil, result, { status = 200 })
+        end
+        local conversation, backend = Conversation(agent, root), provider.backend()
+        if scenario.autopilot then permission.grant_autopilot(conversation, agent) end
+        backend:send(agent, conversation, function(ok, err, text, meta)
+          test.equal(ok, true, err)
+          if scenario.revoke and meta and meta.event == "tool_batch_complete" then
+            permission.revoke_autopilot(conversation)
+          end
+          if meta and meta.event == "tool_call_request" then
+            approvals = approvals + 1
+            backend:resolve_tool_call(agent, conversation, meta.request, "allow", function() end)
+          elseif meta and meta.done then response = text end
+        end)
+        test.equal(executions, scenario.repetitions)
+        test.equal(requests, scenario.repetitions + 1)
+        test.equal(approvals, scenario.revoke and 1 or (scenario.read_only or scenario.autopilot) and 0 or scenario.repetitions)
+        test.ok(final_payload:find("fresh result " .. scenario.repetitions, 1, true))
+        test.equal(response, "Finished")
+        test.equal(backend.active, false)
+      end)
+    end
+
     test.it(provider.name .. " preserves deltas equal to or starting with previous text", function()
       http.request = function(_, _, options)
         options.on_header({ status = 200 })

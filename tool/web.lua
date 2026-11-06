@@ -19,11 +19,6 @@ local function compact_web_activity(call, status)
   return "**" .. label .. "**: " .. (target ~= "" and target or "web") .. Tool.status_suffix(status)
 end
 
-local function web_requires_approval(arguments)
-  if config.plugins.assistant.web_search_provider == "browser" then return true end
-  return context.web_request_requires_approval(arguments)
-end
-
 ---Recognize challenge pages without rejecting ordinary forms using CAPTCHA.
 local function is_browser_challenge(body)
   if not context.looks_like_html(body) then return false end
@@ -56,15 +51,6 @@ local function web_fetch_raw(url, method, headers, body, timeout_ms)
     OPTIONS = true
   }
   if not allowed[method] then return false, "unsupported HTTP method: " .. method end
-  if config.plugins.assistant.web_search_provider == "browser" then
-    if method ~= "GET" or (type(headers) == "table" and next(headers))
-      or (headers ~= nil and type(headers) ~= "table") or (body ~= nil and body ~= "")
-    then return false, "Browser page fetching supports GET without custom headers or a request body. Use HTTP mode for other requests." end
-    if not context.confirm("browser_fetch", url,
-      "Load this page and its public third-party resources in the Assistant browser profile.")
-    then return false, "user denied browser page request" end
-    return require("plugins.assistant.web.browser").fetch(url, timeout_ms, context.active_conversation(), context.active_execution())
-  end
   if not context.host_allowed(parsed.host) and not context.confirm("web_request", url, method) then
     return false, "user denied web request: " .. tostring(url)
   end
@@ -237,13 +223,6 @@ function webtools.web_search(query, limit, timeout_ms)
   query = context.optional_text(query)
   if not query then return false, "missing query" end
   local conf = config.plugins.assistant or {}
-  if conf.web_search_provider == "browser" then
-    if not context.confirm("browser_search", conf.web_browser_engine or "duckduckgo",
-      "Browser search sends the query and loads public third-party page resources in a dedicated browser profile.")
-    then return false, "user denied browser search" end
-    local browser = require "plugins.assistant.web.browser"
-    return browser.search(query, limit, timeout_ms, context.active_conversation(), context.active_execution())
-  end
   local url = context.optional_text(conf.web_search_url)
   if not url then return false, "web search provider not configured" end
   local param = context.optional_text(conf.web_search_query_param) or "q"
@@ -327,9 +306,9 @@ webtools.tools = {
     callback = webtools.web_fetch,
     activity_label = function() return "Fetching web page" end,
     compact_activity_markdown = compact_web_activity,
-    description = "Fetch a URL after confirmation. Browser mode reads rendered text from public HTTPS pages; HTTP mode returns the HTTP response body.",
+    description = "Fetch an HTTP or HTTPS URL after confirmation and return the HTTP response body.",
     read_only = true,
-    requires_approval = web_requires_approval,
+    requires_approval = context.web_request_requires_approval,
     params = {
       { name = "url", description = "HTTP or HTTPS URL to fetch.", type = "string" },
       { name = "method", description = "HTTP method. Defaults to GET.", type = "string", enum = { "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS" }, required = false },
@@ -345,10 +324,7 @@ webtools.tools = {
     compact_activity_markdown = compact_web_activity,
     description = "Search the web using the configured assistant web search page or JSON endpoint.",
     read_only = true,
-    requires_approval = function(arguments)
-      if config.plugins.assistant.web_search_provider == "browser" then return true end
-      return context.web_request_requires_approval(arguments)
-    end,
+    requires_approval = context.web_request_requires_approval,
     params = {
       { name = "query", description = "Search query.", type = "string" },
       { name = "limit", description = "Maximum number of formatted results.", type = "number", required = false },
@@ -362,7 +338,7 @@ webtools.tools = {
     compact_activity_markdown = compact_web_activity,
     description = "Fetch a URL and return lines matching a pattern.",
     read_only = true,
-    requires_approval = web_requires_approval,
+    requires_approval = context.web_request_requires_approval,
     params = {
       { name = "url", description = "HTTP or HTTPS URL to fetch.", type = "string" },
       { name = "pattern", description = "Text or Lua pattern to find in the fetched body.", type = "string" },

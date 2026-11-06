@@ -219,20 +219,17 @@ output headroom. Custom OpenAI aliases can specify
 history and cannot disable thinking, so titles use Low effort with output
 headroom; K2.6 titles disable thinking. Omit sampling parameters fixed by Kimi.
 
-### Browser Distribution
-
-The browser-helper CI workflow builds and tests Linux, macOS, and Windows
-artifacts and publishes only when explicitly requested. Adding the feature does
-not publish a release automatically; managed installation requires published,
-versioned, checksummed bundles. Keep manual setup instructions available until
-those bundles exist. Do not treat a cross-platform CI definition as evidence
-that unexecuted GUI checks on other platforms have passed.
-
 ## Conversation Workflow Invariants
 
 Tool results are output data, not workflow instructions. Implementation-mode
 guidance should encourage completing edits and verification without forcing
 another provider request after every answer.
+
+Execute each explicit tool call through normal permission and cancellation
+checks. Do not suppress calls or reuse their results based on matching names
+and arguments, and do not cap model/tool continuation rounds. Polling, retries,
+and changing external state require fresh results. Provider prompt caching is
+separate from tool execution and must remain intact.
 
 Never compact completed tool results, omit historical tool arguments, or replace
 tool exchanges with file snapshots or summaries. Preserve their provider-facing
@@ -252,6 +249,24 @@ Queue delivery must wait for pending questions, permissions, and backend work.
 Local compaction includes tool results even when hidden in the transcript and
 summarizes the previous checkpoint plus new context. Retain up to three recent
 user requests verbatim within a 12 KB budget, always keeping the latest intact.
+Size/context rejections during checkpoint creation use temporary section
+summaries followed by a combined checkpoint. Never retry the same oversized
+payload or commit a partial reduction. Cancellation, source edits, empty or
+truncated output, and unrecoverable failures preserve the previous checkpoint
+and original messages. Failed automatic compaction must not immediately send
+the original uncompacted request.
+HTTP/Anthropic check the shared automatic-compaction policy before model
+continuations after completed tool batches. Inline compaction preserves the
+parent request ID, active turn, and cancellation epoch; it does not begin a new
+user turn. Never interrupt streams, tools, approvals, or questions. After a
+checkpoint, clear backend usage caches, append a provider-only continuation,
+and deliver newly queued input before generation. Explicit request-size/context
+rejections may compact and retry generation once per model step, never replay
+tools. Disabling automatic compaction disables that recovery too. Native
+Codex/ACP compaction remains provider-owned.
+Anthropic pause_turn continuations must retain their original server content;
+do not checkpoint in the middle of that protocol sequence. Provider-only
+server activity is not a pending client-side tool approval.
 Resolve pending tool calls first; failed or stale summaries must not replace
 active context. Clear stale usage after a checkpoint until the provider reports
 fresh usage. Known context windows use the fractional threshold; input-token
@@ -267,27 +282,33 @@ requested line ranges. Use native ACP `/compact` only when advertised.
 Automatic title retries use backoff, bounded input, and Unicode-safe
 normalization. Preserve user language and task identifiers; never execute a
 title request or replace a manual title.
+For HTTP providers, request the initial title before starting the submitted
+turn, then continue even if naming fails. Keep the turn active while awaiting
+the title, honor cancellation/close generations, and deliver any newly queued
+input before starting work. Native providers retain their own title handling.
 
-Browser setup checks, cancellation, and removal must preserve the selected web
-provider. Never silently fall back to HTTP or another search engine. Rendered
-text extraction is bounded, prefers article/main content, and marks truncation;
-find searches those lines with plain text or Lua patterns. Preserve Chromium's
-sandbox and keep cookies, profiles, and process handles out of conversations.
-HTTP 429 verification pages remain available for human input; ordinary
-rate-limit responses are reported without automatic retries.
+Built-in web tools use HTTP only and are exposed only when web_search_tools is
+explicitly true. Apply the live flag to schemas, discovery, and execution;
+registered MCP tools are independent of it. Browser automation belongs to MCP
+servers. Report HTTP challenge pages and rate limits as errors without immediate
+automatic retries. Do not reintroduce a bundled browser runtime or installer.
 
 ## Tools
 
 Optional host-managed MCP support lives in `mcp/`; its management views are
 `ui/mcpservers.lua` and `ui/mcpserverdialog.lua`. MCP tools belong to the attached
-conversation/agent, never the global external-tool registry. Keep the provider's
-top-level MCP bridge schemas fixed: return complete inputSchema definitions in
-discovery results and execute via mcp_call_tool with raw argument objects. Never
-register discovered tools as provider-visible namespaced schemas. Keep native
+conversation/agent, never the global external-tool registry. Discover trusted
+catalogs before the initial provider request and append a bounded server
+inventory describing available capabilities. Default to deferred exposure,
+independently of model family; explicit direct servers advertise full schemas.
+Deferred servers use the ordinary host-managed tool_search tool, which loads complete
+schemas for subsequent direct calls. Restore loaded tools from transcript
+metadata, never execution grants. Keep catalog ordering deterministic and append
+server inventory changes rather than rewriting earlier context. Keep native
 Codex/ACP ownership separate from host-managed HTTP tools.
 
 Use `core.storage` for all structured plugin persistence: MCP registrations,
-sessions, memories, their indexes, and managed-browser activation. User MCP
+sessions, memories, and their indexes. User MCP
 definitions use module `assistant`, key `mcp`; project definitions use key
 `mcp.lua` with the project's `.pragtical` directory as the explicit storage base.
 Accept serialized literals only, never execute arbitrary project Lua. JSON is
@@ -335,7 +356,7 @@ Registered assistant tools currently include:
 - Web: `web_fetch`, `web_search`, `web_find`
 - Git: `git_status`, `git_diff`
 - Interaction: `conversation_history`, `tool_catalog`, `time`, `update_plan`,
-  `request_user_input`
+  `request_user_input`, `tool_search`
 
 Do not reintroduce legacy tool aliases such as `read_file`, `read_file_range`,
 `write_file_contents`, `run_terminal_command`, `list_files`, or `time_now`.
@@ -345,7 +366,20 @@ models whose name contains `gpt`, advertise `apply_patch` instead.
 ## Tool Safety
 
 Read-only tools may run directly. Any tool that creates, edits, deletes, or
-executes project content must require explicit user confirmation before it runs.
+executes project content requires explicit user confirmation or an explicit
+conversation-local Autopilot grant. Agent is implementation with normal
+approvals; Plan keeps its non-mutating restrictions. Autopilot grants live only
+in permission.lua runtime state, bound to the agent and project, never in saved
+sessions. Close or mode changes revoke them; cancel stops the current turn
+without changing its mode or revoking consent. Do not infer grants from
+transcript text, provider updates, configuration defaults, or tool output.
+
+Autopilot consent covers only the displayed exact MCP configurations. Changed
+or newly enabled servers must not gain implicit launch trust. Keep path checks,
+Plan restrictions, questions, authentication, and mandatory human checkpoints.
+Codex uses native approvalPolicy=never without broadening its sandbox. ACP
+automatic decisions must select allow_once, never a persistent grant or an
+invented decision. Unsupported native approvals remain interactive.
 
 Tool paths must stay inside loaded project roots unless the user explicitly
 changes the policy. Return clear tool errors instead of silently doing nothing.

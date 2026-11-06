@@ -1,6 +1,7 @@
 local core = require "core"
 local json = require "core.json"
 local Elicitation = require "plugins.assistant.backend.acp_elicitation"
+local permission = require "plugins.assistant.permission"
 
 local M = {}
 
@@ -25,6 +26,7 @@ function M.install(Class, h)
     self.on_event = nil
     self.event_agent, self.event_conversation, self.event_state = nil, nil, nil
     self.background_state, self.idle_assistants, self.loaded_threads = nil, nil, {}
+    self.thread_approval_policies = {}
   end
   function Class:idle_event(ok, err, response, meta)
     local conversation = self.event_conversation
@@ -170,7 +172,7 @@ function M.install(Class, h)
     local wanted_effort = agent.reasoning_effort
     local params = { threadId = conversation.codex_thread_id, excludeTurns = true,
       cwd = conversation.project_dir, model = agent.model ~= "" and agent.model or nil,
-      approvalPolicy = agent.approval_policy, approvalsReviewer = "user", sandbox = agent:appserver_sandbox(),
+      approvalPolicy = permission.approval_policy(agent, conversation), approvalsReviewer = "user", sandbox = agent:appserver_sandbox(),
       serviceName = "pragtical_assistant", developerInstructions = agent:appserver_instructions(conversation) }
     local result, err, rpc_error = self:rpc(agent, conversation, method, params)
     if not result then return nil, err, rpc_error end
@@ -180,6 +182,8 @@ function M.install(Class, h)
     end
     if not conversation.codex_thread_id then return nil, "Codex did not return a thread ID" end
     self.loaded_threads[conversation.codex_thread_id] = true
+    self.thread_approval_policies = self.thread_approval_policies or {}
+    self.thread_approval_policies[conversation.codex_thread_id] = params.approvalPolicy
     if restore then
       local turns, cursor, seen = {}, nil, {}
       repeat
@@ -285,17 +289,33 @@ function M.install(Class, h)
         self.active_thread_id = conversation.codex_thread_id
         local params = { threadId = conversation.codex_thread_id,
           input = { { type = "text", text = h.last_user(conversation) } }, cwd = conversation.project_dir,
-          approvalPolicy = agent.approval_policy, approvalsReviewer = "user", sandboxPolicy = h.sandbox(agent, conversation),
+          approvalPolicy = permission.approval_policy(agent, conversation), approvalsReviewer = "user", sandboxPolicy = h.sandbox(agent, conversation),
           model = agent.model ~= "" and agent.model or nil, clientUserMessageId = client_id }
         if conversation.collaboration_mode and conversation.collaboration_mode ~= "" then
           params.collaborationMode = agent:build_collaboration_mode(conversation.collaboration_mode)
         else params.effort = agent:configured_appserver_reasoning_effort() end
-        if queued then params = { threadId = conversation.codex_thread_id, queuedSubmissionId = queued } end
+        local policy = params.approvalPolicy
+        if queued then
+          -- Queue starts inherit settings and cannot carry turn overrides.
+          if (self.thread_approval_policies or {})[conversation.codex_thread_id] ~= policy then
+            local updated
+            updated, err = self:rpc(agent, conversation, "thread/settings/update", {
+              threadId = conversation.codex_thread_id, approvalPolicy = policy, approvalsReviewer = "user" })
+            if not updated then state.error = err or "Could not apply permissions before starting queued work" end
+          end
+          params = { threadId = conversation.codex_thread_id, queuedSubmissionId = queued }
+        end
         local result
-        result, err = self:rpc(agent, conversation, queued and "thread/queue/start" or "turn/start", params)
-        if not result then state.error = err
+        if not state.error then
+          result, err = self:rpc(agent, conversation, queued and "thread/queue/start" or "turn/start", params)
+        end
+        if not result then state.error = state.error or err
         elseif result.turn and not state.done then
           self.active_turn_id, state.active_turn_id = result.turn.id, result.turn.id
+        end
+        if result then
+          self.thread_approval_policies = self.thread_approval_policies or {}
+          self.thread_approval_policies[conversation.codex_thread_id] = policy
         end
       end
       while not state.done and not state.error and not self:is_cancelled() and self.proc and self.proc:running() do

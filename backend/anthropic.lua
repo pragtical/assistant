@@ -9,6 +9,7 @@ local assistant_tools = require "plugins.assistant.tools"
 local permission = require "plugins.assistant.permission"
 local stream_state = require "plugins.assistant.stream_state"
 local Tool = require "plugins.assistant.tool"
+local compaction = require "plugins.assistant.backend.compaction"
 
 ---Anthropic Messages API streaming backend.
 ---
@@ -177,71 +178,6 @@ local function provider_timeout(agent)
   return timeout_ms / 1000
 end
 
----Handle yield ui.
-local function yield_ui()
-  if coroutine.isyieldable() then
-    core.redraw = true
-    coroutine.yield()
-  end
-end
-
----Handle stable encode.
-local function stable_encode(value)
-  local kind = type(value)
-  if kind ~= "table" then return json.encode(value) end
-  local is_array = true
-  local max = 0
-  local count = 0
-  for key in pairs(value) do
-    count = count + 1
-    if count % 64 == 0 then yield_ui() end
-    if type(key) ~= "number" or key < 1 or key % 1 ~= 0 then
-      is_array = false
-    elseif key > max then
-      max = key
-    end
-  end
-  if is_array and max == count then
-    local parts = {}
-    for i = 1, max do
-      table.insert(parts, stable_encode(value[i]))
-      if i % 64 == 0 then yield_ui() end
-    end
-    return "[" .. table.concat(parts, ",") .. "]"
-  end
-  local keys = {}
-  for key in pairs(value) do
-    table.insert(keys, tostring(key))
-    if #keys % 64 == 0 then yield_ui() end
-  end
-  table.sort(keys)
-  local parts = {}
-  for i, key in ipairs(keys) do
-    table.insert(parts, json.encode(key) .. ":" .. stable_encode(value[key]))
-    if i % 64 == 0 then yield_ui() end
-  end
-  return "{" .. table.concat(parts, ",") .. "}"
-end
-
----Handle tool call signature.
-local function literal_regex_text(text)
-  text = tostring(text or "")
-  return text:find("[%.%^%$%*%+%?%(%)%[%]%{%}%|\\]") == nil
-end
-
----Return normalized arguments for repeated-call detection.
-local function normalized_tool_arguments_for_signature(name, arguments)
-  if type(arguments) ~= "table" then return arguments end
-  local normalized = Tool.clone_table(arguments)
-  if name == "search" then
-    normalized.search_type = normalized.search_type or "plain"
-    if normalized.search_type == "regex" and literal_regex_text(normalized.text) then
-      normalized.search_type = "plain"
-    end
-  end
-  return normalized
-end
-
 local function streamed_content_blocks(content_blocks)
   local indexes = {}
   for index in pairs(content_blocks or {}) do
@@ -262,49 +198,6 @@ local function streamed_content_blocks(content_blocks)
     end
   end
   return #blocks > 0 and blocks or nil
-end
-
----Handle tool call signature.
-local function tool_call_signature(agent, call)
-  local name = call and call.name
-  if agent and agent.resolve_tool_name then
-    name = agent:resolve_tool_name(name)
-  end
-  local arguments = call and call.arguments or {}
-  if type(arguments) == "string" then
-    local decoded = json.decode(arguments)
-    if decoded ~= nil then arguments = decoded end
-  end
-  arguments = normalized_tool_arguments_for_signature(name, arguments)
-  return tostring(name or "unknown") .. ":" .. stable_encode(arguments)
-end
-
----Clear a table in place.
-local function clear_table(value)
-  if type(value) ~= "table" then return end
-  for key in pairs(value) do value[key] = nil end
-end
-
----Return whether a completed tool call may have changed project state.
-local function tool_call_may_mutate_project(agent, conversation, call)
-  local name = agent and agent.resolve_tool_name
-    and agent:resolve_tool_name(call and call.name)
-    or call and call.name
-  if name == "update_plan" or name == "request_user_input" then return false end
-  if agent and agent.classify_tool_call then
-    local ok, classification = pcall(agent.classify_tool_call, agent, call, conversation)
-    if ok and classification and classification.category then
-      return classification.category ~= "read_only"
-    end
-  end
-  return name == "edit"
-    or name == "write"
-    or name == "apply_patch"
-    or name == "exec_command"
-    or name == "write_stdin"
-    or name == "send_eof"
-    or name == "interrupt_exec"
-    or name == "close_exec"
 end
 
 ---Add tool result.
@@ -517,7 +410,7 @@ local function add_tool_activity(agent, conversation, call, status, result)
   local persisted_status, skip = persisted_tool_activity_status(status)
   if skip then return end
   status = persisted_status
-  local id = call and (call.id or call.call_id or tool_call_signature(agent, call)) or name
+  local id = call and (call.id or call.call_id or tostring(call)) or name
   local tool = agent.tools and agent.tools[name] or nil
   local activity_context = {
     verbose_tool_calling = verbose_tool_calling(),
@@ -542,22 +435,6 @@ local function resume_in_background(pending)
   core.add_background_thread(function()
     pending.resume()
   end)
-end
-
----Handle max tool call rounds.
-local function max_tool_call_rounds()
-  local conf = config.plugins.assistant or {}
-  local rounds = tonumber(conf.max_tool_call_rounds) or 0
-  if rounds <= 0 then return nil end
-  return math.floor(rounds)
-end
-
----Return maximum identical tool calls allowed in one assistant turn.
-local function max_repeated_tool_calls()
-  local conf = config.plugins.assistant or {}
-  local calls = tonumber(conf.max_repeated_tool_calls) or 4
-  if calls < 1 then calls = 1 end
-  return math.floor(calls)
 end
 
 ---Handle raw request payload.
@@ -660,9 +537,7 @@ local function request_audit_payload(agent, conversation, payload, round)
     messages = #messages,
     content_bytes = 0,
     tool_calls = 0,
-    tool_results = 0,
-    duplicate_tool_notices = 0,
-    loop_warnings = 0
+    tool_results = 0
   }
   local tool_result_counts = {}
   for index, message in ipairs(messages) do
@@ -678,12 +553,6 @@ local function request_audit_payload(agent, conversation, payload, round)
           local tool_name = tostring(block.content or ""):match("^Tool `([^`]+)` result:")
           if tool_name then
             tool_result_counts[tool_name] = (tool_result_counts[tool_name] or 0) + 1
-          end
-          if tostring(block.content or ""):find("Repeated tool call skipped", 1, true) then
-            totals.duplicate_tool_notices = totals.duplicate_tool_notices + 1
-          end
-          if tostring(block.content or ""):find("repeated tool call loop detected", 1, true) then
-            totals.loop_warnings = totals.loop_warnings + 1
           end
         end
       end
@@ -1070,14 +939,18 @@ end
 ---@param agent assistant.Agent
 ---@param conversation assistant.Conversation
 ---@param callback fun(ok: boolean, err?: string)
-function AnthropicBackend:local_compact(agent, conversation, callback)
-  if self.active then callback(false, "provider request is still active"); return end
+---@param options table|nil Internal inline/trigger options for a paused workflow.
+function AnthropicBackend:local_compact(agent, conversation, callback, options)
+  options = options or {}
+  local inline = options.inline == true
+  if self.active and not inline then callback(false, "provider request is still active"); return end
+  if inline and not self.active then callback(false, "no active workflow to compact"); return end
   if conversation:has_unresolved_tool_calls() then callback(false, "resolve pending tool calls before compaction"); return end
   if not (agent and agent.has_capability and agent:has_capability("local_compact")) then
     callback(false, "agent does not support local compaction")
     return
   end
-  local request_id = self:begin_request()
+  local request_id = inline and self.request_id or self:begin_request()
   local cancel_epoch = self.cancel_epoch
   agent:set_loading(true)
   conversation:set_status("compacting", { autosave = false })
@@ -1087,22 +960,20 @@ function AnthropicBackend:local_compact(agent, conversation, callback)
   refresh_model_metadata(agent, conversation, function()
     if request_id ~= self.request_id then return end
     if cancelled() then
-      self:finish_request(); agent:set_loading(false)
+      if not inline then self:finish_request() end
+      agent:set_loading(false)
       conversation:set_status("cancelled", { autosave = false })
       callback(false, "request cancelled"); return
     end
-    local payload = agent:build_compact_payload(conversation)
-    local body = jsonutil.encode(payload)
-    conversation:append_raw_response("anthropic-compact-request", payload)
-    http.post(url, "application/json", nil, {
+    compaction.post(agent, conversation, url, {
+      log_prefix = "anthropic-compact", snapshot = source,
       headers = agent:get_headers(),
-      body = body,
       timeout = provider_timeout(agent),
-      is_cancelled = function() return self:is_cancelled(cancel_epoch) end,
+      is_cancelled = cancelled,
       on_done = function(ok, err, result, info)
         if request_id ~= self.request_id then return end
-        self:finish_request()
-        agent:set_loading(false)
+        if not inline then self:finish_request() end
+        agent:set_loading(inline and not self:is_cancelled(cancel_epoch))
         if self:is_cancelled(cancel_epoch) then
           conversation:set_status("cancelled", { autosave = false })
           callback(false, "request cancelled")
@@ -1115,17 +986,16 @@ function AnthropicBackend:local_compact(agent, conversation, callback)
             callback(false, "conversation changed during compaction; history was preserved")
             return
           end
-          conversation:append_raw_response("anthropic-compact-response", result)
           local summary = agent:parse_response(result)
           if type(summary) == "string" and summary:find("%S") then
-            local compaction_trigger = conversation._assistant_compaction_trigger or "manual"
+            local compaction_trigger = options.trigger or conversation._assistant_compaction_trigger or "manual"
             conversation._assistant_compaction_trigger = nil
             conversation:record_local_compaction(summary, {
               message_count = source.message_count,
               trigger = compaction_trigger,
               usage = agent:parse_usage(result)
             })
-            conversation:set_status("idle", { autosave = false })
+            conversation:set_status(inline and "working" or "idle", { autosave = false })
             callback(true, nil, summary, { info = info, usage = agent:parse_usage(result) })
           else
             conversation:set_status("error", { autosave = false })
@@ -1208,8 +1078,6 @@ function AnthropicBackend:send(agent, conversation, callback)
   local stream_error
   local tools_enabled = has_tool_payload(agent)
   local parse_tools = can_parse_tool_calls(agent)
-  local tool_call_counts = {}
-  local tool_result_cache = {}
 
   ---Save the completed conversation without rewriting provider history.
   local function save_after_done()
@@ -1300,6 +1168,20 @@ function AnthropicBackend:send(agent, conversation, callback)
   end
 
   local post_once
+  local function compact_before_continuation(round)
+    compaction.continue(self, agent, conversation, callback, function(ok, err)
+      if not ok then fail(err); return end
+      chunks, usage, stream_error = {}, nil, nil
+      post_once(round, true)
+    end, is_cancelled)
+  end
+  local function recover_context(round, recovered, result, info)
+    if recovered or not compaction.enabled(agent) or not compaction.is_size_error(result, info)
+      or conversation:has_unresolved_tool_calls() then return false end
+    conversation:append_raw_response("anthropic-context-rejection", raw_error_payload(info, result))
+    compact_before_continuation(round)
+    return true
+  end
   local function continue_server_turn(text, blocks, round)
     if not blocks or #blocks == 0 then fail("Provider paused without resumable content"); return end
     if text and text ~= "" then
@@ -1311,20 +1193,12 @@ function AnthropicBackend:send(agent, conversation, callback)
     core.add_background_thread(function()
       if is_cancelled() then fail("request cancelled"); return end
       chunks = {}
-      post_once((round or 0) + 1)
+      post_once((round or 0) + 1, nil, true)
     end)
   end
   ---Handle request tool approval.
   local function request_tool_approval(calls, round, defer_continuation)
     if not calls_include_tool(agent, calls, "implement_plan") and finish_plan_if_complete() then return end
-    local max_rounds = max_tool_call_rounds()
-    if max_rounds and round >= max_rounds then
-      fail(string.format(
-        "tool call round limit exceeded after %d model/tool round(s); stop and ask the user how to continue",
-        max_rounds
-      ))
-      return
-    end
     callback(true, nil, nil, { event = "finalize_pending_assistant" })
     local index = 1
     local function notify_activity_update(options)
@@ -1493,8 +1367,6 @@ function AnthropicBackend:send(agent, conversation, callback)
         })
         return
       end
-      local signature = tool_call_signature(agent, call)
-      tool_call_counts[signature] = (tool_call_counts[signature] or 0) + 1
       local provider_message = agent:tool_call_provider_message(calls, index)
       conversation:add("tool_call", agent:tool_call_display(call), {
         meta = {
@@ -1504,58 +1376,12 @@ function AnthropicBackend:send(agent, conversation, callback)
       })
       add_tool_activity(agent, conversation, call, "requested")
       notify_activity_update({ force_transcript = true })
-      if tool_call_counts[signature] > 1 then
-        local cached = tool_result_cache[signature]
-        if not cached and tool_call_counts[signature] > max_repeated_tool_calls() then
-          local result = string.format(
-            "repeated tool call loop detected: `%s` was called %d times with the same arguments in one turn. Stop inspecting and proceed with the available results, or ask the user how to continue.",
-            tostring(resolved_name or call.name or "tool"),
-            tool_call_counts[signature]
-          )
-          add_tool_activity(agent, conversation, call, "completed", result)
-          add_tool_result(agent, conversation, call, result, "error")
-          fail(result)
-          return
-        end
-        local result = "repeated tool call suppressed; the same tool and arguments were already executed in this turn."
-        local status = "error"
-        if cached then
-          status = cached.status or "ok"
-          result = tostring(cached.result or "")
-          if tool_call_counts[signature] > 2 then
-            result = result .. "\n\nThis exact tool call has already been answered. Do not call it again; continue with the available result and provide the next useful response."
-          end
-          if tool_call_counts[signature] > max_repeated_tool_calls() then
-            result = result .. "\n\nThe same cached tool call has repeated too many times, so this tool loop is being stopped without running the tool again. No more tool calls will be available in the next continuation; provide the final answer using the available results."
-            add_tool_activity(agent, conversation, call, "completed", result)
-            add_tool_result(agent, conversation, call, result, status)
-            conversation:set_status("working", { autosave = false })
-            agent:set_loading(true)
-            post_once(round + 1, true)
-            return
-          end
-        end
-        add_tool_activity(agent, conversation, call, cached and "completed" or "failed", result)
-        add_tool_result(
-          agent,
-          conversation,
-          call,
-          result,
-          status
-        )
-        index = index + 1
-        ask_next()
-        return
-      end
       conversation:set_status("waiting for tool approval", { autosave = false })
       agent:set_loading(false)
       self.pending_tool_call = {
         agent = agent,
         conversation = conversation,
         call = call,
-        signature = signature,
-        result_cache = tool_result_cache,
-        tool_call_counts = tool_call_counts,
         resume = function()
           index = index + 1
           ask_next()
@@ -1569,7 +1395,8 @@ function AnthropicBackend:send(agent, conversation, callback)
         self:resolve_tool_call(agent, conversation, { id = call.id or call.call_id or tostring(index) }, "allow", notify_activity_update)
         return
       end
-      if agent.tool_requires_approval and not agent:tool_requires_approval(call) then
+      if permission.autopilot(agent, conversation)
+        or agent.tool_requires_approval and not agent:tool_requires_approval(call) then
         self:resolve_tool_call(agent, conversation, { id = call.id or call.call_id or tostring(index) }, "allow", notify_activity_update)
         return
       end
@@ -1632,7 +1459,7 @@ function AnthropicBackend:send(agent, conversation, callback)
   end
 
   ---Handle send streaming.
-  local function send_streaming(payload, body, round, tools_available)
+  local function send_streaming(payload, body, round, tools_available, recovered)
     local response_stop_reason
     local saw_message_stop = false
     local response_info
@@ -1948,29 +1775,32 @@ function AnthropicBackend:send(agent, conversation, callback)
           flush_raw_stream_events(true)
           local error_body = decode_error_body(table.concat(error_chunks))
           local raw_error = raw_error_payload(info, error_body, err)
+          if recover_context(round, recovered, raw_error, info) then return end
           fail(request_error("Chat request", agent, info, raw_error, err), info, raw_error)
         end
       end
     })
   end
 
-  post_once = function(round, without_tools)
+  post_once = function(round, recovered, preserve_server_turn)
     if is_cancelled() then
       fail("request cancelled")
       return
     end
     round = round or 0
-    local payload = agent:build_payload(conversation)
-    local tools_available = tools_enabled and not without_tools
-    if without_tools then
-      payload.tools = nil
+    if round > 0 and not recovered and not preserve_server_turn and compaction.should_auto(agent, conversation)
+      and not conversation:has_unresolved_tool_calls() then
+      compact_before_continuation(round)
+      return
     end
+    local payload = agent:build_payload(conversation)
+    local tools_available = tools_enabled
     local body = jsonutil.encode(payload)
     conversation:append_raw_response("anthropic-request", raw_request_payload(payload))
     conversation:append_raw_response("anthropic-request-audit", request_audit_payload(agent, conversation, payload, round))
 
     if payload.stream then
-      send_streaming(payload, body, round, tools_available)
+      send_streaming(payload, body, round, tools_available, recovered or preserve_server_turn)
       return
     end
 
@@ -1981,6 +1811,7 @@ function AnthropicBackend:send(agent, conversation, callback)
       is_cancelled = is_cancelled,
       on_done = function(ok, err, result, info)
         if is_cancelled() then fail("request cancelled"); return end
+        if recover_context(round, recovered or preserve_server_turn, result, info) then return end
         local response_error = agent:parse_response_error(result)
         if response_error then
           fail(request_error("Chat request", agent, info, response_error, err), info, result)
@@ -2035,7 +1866,10 @@ function AnthropicBackend:send(agent, conversation, callback)
       fail("request cancelled")
       return
     end
-    post_once(0)
+    require("plugins.assistant.mcp").prepare_async(conversation, is_cancelled, function(ok, err)
+      if not ok then fail("MCP preparation failed: " .. tostring(err)); return end
+      post_once(0)
+    end)
   end, is_cancelled)
 end
 
@@ -2073,7 +1907,7 @@ function AnthropicBackend:resolve_tool_call(agent, conversation, request, decisi
     if prefix then
       conversation:approve_command_prefix(prefix)
     elseif conversation.approve_tool then
-      conversation:approve_tool(assistant_tools.approval_key(call.name))
+      conversation:approve_tool(call.name)
     end
   elseif decision == "allow_session"
     and conversation.approve_tool
@@ -2084,6 +1918,7 @@ function AnthropicBackend:resolve_tool_call(agent, conversation, request, decisi
   conversation:set_status("calling tool", { autosave = false })
   agent:set_loading(true)
   local cancel_epoch = self.cancel_epoch
+  local confirm = permission.tool_confirmation(agent, conversation)
   core.add_background_thread(function()
     local protected_ok, ok, result = pcall(function()
       local previous_conversation = agent._assistant_tool_conversation
@@ -2091,7 +1926,7 @@ function AnthropicBackend:resolve_tool_call(agent, conversation, request, decisi
       local execute_ok, tool_ok, tool_result = pcall(function()
         return agent:execute_tool(call, {
           is_cancelled = function() return self:is_cancelled(cancel_epoch) end,
-          confirm = function() return true end
+          confirm = function(action) return not self:is_cancelled(cancel_epoch) and confirm(action) end
         })
       end)
       agent._assistant_tool_conversation = previous_conversation
@@ -2110,16 +1945,6 @@ function AnthropicBackend:resolve_tool_call(agent, conversation, request, decisi
       return
     end
     add_tool_activity(agent, conversation, call, ok and "completed" or "failed", result)
-    if pending.result_cache and pending.signature then
-      if ok and tool_call_may_mutate_project(agent, conversation, call) then
-        clear_table(pending.result_cache)
-        clear_table(pending.tool_call_counts)
-      end
-      pending.result_cache[pending.signature] = {
-        status = ok and "ok" or "error",
-        result = result
-      }
-    end
     add_tool_result(agent, conversation, call, result, ok and "ok" or "error")
     conversation:set_status("working", { autosave = false })
     agent:set_loading(true)

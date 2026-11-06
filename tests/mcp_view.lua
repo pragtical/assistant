@@ -60,6 +60,8 @@ test.describe("MCP Assistant view workflow", function()
       manager:edit(manager:selected())
       capture("server-editor")
       local dialog = manager.dialog
+      test.equal(#dialog.exposure.list.rows - 1, 2)
+      test.equal(dialog.exposure:get_selected_data(), "deferred")
       core.set_active_view(dialog.id.textview)
       require("core.command").perform("assistant-mcp-dialog:next")
       test.equal(core.active_view, dialog.scope)
@@ -116,7 +118,7 @@ test.describe("MCP Assistant view workflow", function()
     if not ok then error(err) end
   end)
 
-  test.it("approves, trusts, executes, renders, saves and closes a real MCP server", function()
+  local function conversation_workflow(exposure)
     local probe = process.start({ "luajit", "-v" }, {
       stdin = process.REDIRECT_DISCARD, stdout = process.REDIRECT_DISCARD, stderr = process.REDIRECT_DISCARD })
     if not probe then test.skip_now("Optional LuaJIT subprocess fixture unavailable") end
@@ -134,7 +136,7 @@ test.describe("MCP Assistant view workflow", function()
       config.plugins.assistant.fetch_model_metadata = false
       config.plugins.assistant.generate_conversation_titles = false
       settings.load = function() return { synthetic = { id = "synthetic", scope = "project", spec = {
-        transport = "stdio", command = "luajit", args = {
+        exposure = exposure == "direct" and "direct" or nil, transport = "stdio", command = "luajit", args = {
           system.absolute_path("tests/fixtures/mcp_server.inc"), DATADIR .. "/core/json.lua", "modern" }
       } } }, {} end
       Client.new = function(...)
@@ -147,42 +149,61 @@ test.describe("MCP Assistant view workflow", function()
         requests = requests + 1
         local body = type(options.body) == "string" and require("core.json").decode(options.body) or options.body
         local encoded_tools = require("plugins.assistant.jsonutil").encode(body.tools)
-        if tool_schemas then test.equal(encoded_tools, tool_schemas) else tool_schemas = encoded_tools end
+        if tool_schemas and (exposure == "direct" or requests > 2) then test.equal(encoded_tools, tool_schemas) end
+        tool_schemas = encoded_tools
+        local direct
+        for _, tool in ipairs(body.tools) do if tool.name == "mcp__synthetic__echo" then direct = tool end end
+        if exposure == "direct" or requests > 1 then
+          test.ok(direct, "Direct and discovered MCP tools must carry complete schemas")
+          test.ok(direct.input_schema.properties.text)
+        else test.equal(direct, nil) end
+        for index, message in ipairs(body.messages) do
+          for _, block in ipairs(type(message.content) == "table" and message.content or {}) do
+            if block.type == "tool_use" then
+              test.equal(body.messages[index + 1].content[1].type, "tool_result",
+                "Discovery must not insert context between a tool call and its result")
+            end
+          end
+        end
         if requests > 1 then
           local found = false
           for _, message in ipairs(body.messages) do
             for _, block in ipairs(type(message.content) == "table" and message.content or {}) do
               if block.type == "tool_result" and type(block.content) == "string"
-                and block.content:find(requests == 2 and "inputSchema" or "MCP_VIEW_OK", 1, true) then found = true end
+                and block.content:find(exposure == "deferred" and requests == 2 and "inputSchema" or "MCP_VIEW_OK", 1, true) then found = true end
             end
           end
           test.equal(found, true, "The provider must receive the actual MCP result, not just an empty tool message")
         end
         options.on_done(true, nil, { stop_reason = requests <= 3 and "tool_use" or "end_turn", content = requests <= 3
           and { { type = "tool_use", id = "synthetic-call-" .. requests,
-            name = requests == 1 and "mcp_list_tools" or "mcp_call_tool",
-            input = requests == 1 and { server = "synthetic" } or {
-              server = "synthetic", name = "echo", arguments = { text = "MCP_VIEW_OK " .. requests } } } }
+            name = exposure == "deferred" and requests == 1 and "tool_search" or "mcp__synthetic__echo",
+            input = exposure == "deferred" and requests == 1 and { query = "echo" } or { text = "MCP_VIEW_OK " .. requests } } }
           or { { type = "text", text = "MCP_VIEW_OK" } } }, { status = 200 })
       end
       core.root_view = RootView()
       core.root_view.root_node.is_primary_node = true
       core.root_view.size.x, core.root_view.size.y = core.window:get_size()
-      local agent = Anthropic({ stream = false })
+      local agent = require("plugins.assistant.tools").register_agent_tools(Anthropic({ stream = false }))
       local conversation = Conversation(agent, project)
       view = PromptView({ agent = agent, conversation = conversation, backend = Backend() })
+      local function await(predicate)
+        local ready, problem = pcall(wait, predicate)
+        if not ready then error(tostring(problem) .. "\nRequests: " .. requests .. "\n" .. conversation:to_markdown()) end
+      end
       core.root_view:get_active_node():add_view(view)
       view:dispatch_prompt_turn("Use the synthetic MCP echo tool.")
-      wait(function() return view.pending_tool_call_request ~= nil end)
+      await(function() return view.request_panel:is_visible() and view.pending_local_ui_request ~= nil end)
+      test.equal(requests, 0, "Server trust must precede the first model request")
+      capture("server-trust")
+      test.equal(view.request_panel:submit(), true)
+      await(function() return view.pending_tool_call_request ~= nil end)
       test.equal(#view.request_panel.choices, 3)
       view.request_panel:select(2)
       capture("tool-approval")
       test.equal(view.request_panel:submit(), true)
-      wait(function() return view.request_panel:is_visible() and view.pending_local_ui_request ~= nil end)
-      capture("server-trust")
-      test.equal(view.request_panel:submit(), true)
-      wait(function() return not view.active_prompt_turn end)
-      test.equal(requests, 4, "Discovery and execution must share the session grant without changing schemas")
+      await(function() return not view.active_prompt_turn end)
+      test.equal(requests, 4, "Direct execution must share the session grant without changing schemas")
       test.equal(#(conversation.approved_tools or {}), 0, "MCP grants must not enter saved approvals")
       test.ok(proc and proc:running())
       local saved, save_error = conversation:save()
@@ -191,7 +212,7 @@ test.describe("MCP Assistant view workflow", function()
       test.ok(restored, load_error)
       test.ok(restored:to_markdown():find("MCP_VIEW_OK", 1, true))
       test.ok(restored:to_markdown():find("**MCP** `synthetic` / `echo`", 1, true))
-      capture("completed")
+      capture(exposure .. "-completed")
       view:try_close(function() end)
       view = nil
       wait(function() return not proc:running() end)
@@ -203,5 +224,10 @@ test.describe("MCP Assistant view workflow", function()
     config.plugins.assistant, core.root_view, core.active_view = old_conf, root, active
     common.rm(project, true)
     if not ok then error(err) end
-  end)
+  end
+  for _, exposure in ipairs({ "direct", "deferred" }) do
+    test.it(exposure .. " tools trust, execute, render, save and close a real MCP server", function()
+      conversation_workflow(exposure)
+    end)
+  end
 end)

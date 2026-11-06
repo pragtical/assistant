@@ -53,8 +53,8 @@ end
 
 test.describe("assistant tools", function()
   local old_allow_any_read_path
+  local old_web_search_tools
   local old_web_search_url
-  local old_web_search_provider
   local old_web_search_query_param
   local old_web_search_results_path
   local old_web_timeout_ms
@@ -63,8 +63,7 @@ test.describe("assistant tools", function()
   local old_yield_ui
 
   test.before_each(function()
-    old_web_search_provider = config.plugins.assistant.web_search_provider
-    config.plugins.assistant.web_search_provider = "http"
+    old_web_search_tools = config.plugins.assistant.web_search_tools
     old_allow_any_read_path = config.plugins.assistant.allow_any_read_path
     old_web_search_url = config.plugins.assistant.web_search_url
     old_web_search_query_param = config.plugins.assistant.web_search_query_param
@@ -208,7 +207,7 @@ test.describe("assistant tools", function()
   end)
 
   test.after_each(function()
-    config.plugins.assistant.web_search_provider = old_web_search_provider
+    config.plugins.assistant.web_search_tools = old_web_search_tools
     config.plugins.assistant.allow_any_read_path = old_allow_any_read_path
     config.plugins.assistant.web_search_url = old_web_search_url
     config.plugins.assistant.web_search_query_param = old_web_search_query_param
@@ -257,15 +256,9 @@ test.describe("assistant tools", function()
   test.it("shows web transport before tool arguments in approval prompts", function()
     local body = "Tool: web_search\nArguments:\n{}"
     test.equal(tools.approval_body("web_search", body), "Web transport: HTTP\n\n" .. body)
-    config.plugins.assistant.web_search_provider = "browser"
-    local old_channel, old_engine = config.plugins.assistant.web_browser_channel, config.plugins.assistant.web_browser_engine
-    config.plugins.assistant.web_browser_channel, config.plugins.assistant.web_browser_engine = "chromium", "google"
-    local rendered = tools.approval_body("web_search", body)
-    test.ok(rendered:find("Web transport: Browser (chromium, google)\n\nTool:", 1, true) == 1)
-    test.ok(rendered:find("public third-party", 1, true))
-    test.ok(tools.approval_body("web_fetch", body):find("Web transport: Browser (chromium)", 1, true) == 1)
+    test.equal(tools.approval_body("web_fetch", body), "Web transport: HTTP\n\n" .. body)
+    test.equal(tools.approval_body("web_find", body), "Web transport: HTTP\n\n" .. body)
     test.equal(tools.approval_body("read", body), body)
-    config.plugins.assistant.web_browser_channel, config.plugins.assistant.web_browser_engine = old_channel, old_engine
   end)
 
   test.it("creates, searches, retrieves, updates, and forgets memories", function()
@@ -1373,6 +1366,7 @@ Here is the patch:
   end)
 
   test.it("omits web tools when net is disabled", function()
+    config.plugins.assistant.web_search_tools = true
     local old_net = rawget(_G, "net")
     local old_tools = package.loaded["plugins.assistant.tools"]
     rawset(_G, "net", nil)

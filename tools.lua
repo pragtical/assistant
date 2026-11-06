@@ -35,19 +35,6 @@ tools.set_confirm_write = context.set_confirm_write
 tools.confirm = context.confirm
 tools.read_path_allowed_without_confirmation = context.read_path_allowed_without_confirmation
 
----Keep browser grants separate from old HTTP tool-wide approvals.
-function tools.approval_key(name)
-  local conf = require("core.config").plugins.assistant or {}
-  if (name == "web_fetch" or name == "web_find") and conf.web_search_provider == "browser" then
-    return name .. ":browser:page"
-  end
-  if name == "web_search" and conf.web_search_provider == "browser" then
-    return name .. ":browser:" .. tostring(conf.web_browser_engine or "duckduckgo")
-      .. ":" .. tostring(conf.web_browser_url or "")
-  end
-  return name
-end
-
 ---Check or grant conversation approval, allowing tools to own transient scopes.
 function tools.session_approval(agent, conversation, call, grant)
   local name = agent.resolve_tool_name and agent:resolve_tool_name(call.name) or call.name
@@ -55,34 +42,15 @@ function tools.session_approval(agent, conversation, call, grant)
   if spec.allow_session_approval == false then return false end
   if spec.session_approval then return spec.session_approval(call, grant, conversation) end
   if grant then
-    return conversation.approve_tool and conversation:approve_tool(tools.approval_key(name)) or false
+    return conversation.approve_tool and conversation:approve_tool(name) or false
   end
-  return conversation.tool_approved and conversation:tool_approved(tools.approval_key(name)) or false
-end
-
-function tools.approval_details(name)
-  local conf = require("core.config").plugins.assistant or {}
-  if (name == "web_fetch" or name == "web_find") and conf.web_search_provider == "browser" then
-    return "\n\nBrowser page reading: load the requested HTTPS page and public third-party resources in the shared Assistant-owned project profile. Unexpected top-level origins require separate approval."
-  end
-  if name == "web_search" and conf.web_search_provider == "browser" then
-    return "\n\nBrowser search: send this query to " .. tostring(conf.web_browser_engine or "duckduckgo")
-      .. " and load public third-party page resources in an Assistant-owned profile. "
-      .. "Unexpected top-level origins require a separate approval."
-  end
-  return ""
+  return conversation.tool_approved and conversation:tool_approved(name) or false
 end
 
 ---Show the actual web transport before arguments can push it below the fold.
 function tools.approval_body(name, body)
   if name ~= "web_search" and name ~= "web_fetch" and name ~= "web_find" then return body end
-  local conf = require("core.config").plugins.assistant or {}
-  local transport = "HTTP"
-  if conf.web_search_provider == "browser" then
-    transport = "Browser (" .. tostring(conf.web_browser_channel or "chromium")
-      .. (name == "web_search" and (", " .. tostring(conf.web_browser_engine or "duckduckgo")) or "") .. ")"
-  end
-  return "Web transport: " .. transport .. "\n\n" .. body .. tools.approval_details(name)
+  return "Web transport: HTTP\n\n" .. body
 end
 
 tools.search = file.search

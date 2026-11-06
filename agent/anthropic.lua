@@ -164,10 +164,10 @@ function Anthropic:generate_tools_info(selected)
   local names = {}
   if type(selected) == "table" then
     for _, name in ipairs(selected) do
-      if self.tools[name] then table.insert(names, name) end
+      if self.tools[name] and self:tool_is_enabled(name) then table.insert(names, name) end
     end
   else
-    for name in pairs(self.tools) do table.insert(names, name) end
+    for name in pairs(self.tools) do if self:tool_is_enabled(name) then table.insert(names, name) end end
   end
   table.sort(names)
   for _, name in ipairs(names) do
@@ -579,8 +579,9 @@ end
 
 ---Build compact payload.
 ---@param conversation assistant.Conversation
+---@param source string|nil Optional checkpoint section.
 ---@return table payload
-function Anthropic:build_compact_payload(conversation)
+function Anthropic:build_compact_payload(conversation, source)
   Models.select(self)
   local max_tokens = 4096
   local payload = {
@@ -591,7 +592,7 @@ function Anthropic:build_compact_payload(conversation)
       {
         role = "user",
         content = {
-          { type = "text", text = self:get_compact_prompt(conversation:to_compaction_markdown()) }
+          { type = "text", text = self:get_compact_prompt(source or conversation:to_compaction_markdown()) }
         }
       }
     },

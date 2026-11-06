@@ -17,6 +17,7 @@ local Conversation = require "plugins.assistant.conversation"
 local PromptView = require "plugins.assistant.promptview"
 local http = require "core.http"
 local storage = require "core.storage"
+local permission = require "plugins.assistant.permission"
 
 local function factory(handler, messages)
   return function(_, receive)
@@ -633,7 +634,7 @@ test.describe("MCP client", function()
 
   local function setup(ctx, responder, interaction)
     settings.load = function(project) return { docs = { id = "docs", scope = "project", project = project,
-      spec = { transport = "stdio", command = "synthetic-mcp" } } }, {} end
+      spec = { transport = "stdio", command = "synthetic-mcp", exposure = "direct" } } }, {} end
     settings.resolve = function(spec) return spec end
     Client.new = function(options) return ctx.new(options, factory(function(message)
       if message.method == "tools/list" then return { tools = ctx.tool_catalog or { { name = "echo", inputSchema = { type = "object",
@@ -644,6 +645,7 @@ test.describe("MCP client", function()
     local conversation = Conversation(agent, core.root_project().path)
     conversation.save = function() end
     agent._assistant_tool_conversation = conversation
+    require("plugins.assistant.tools").register_agent_tools(agent)
     mcp.attach(conversation, agent, interaction or function(_, _, spec) spec.submit("", { value = "trust" }) end)
     return agent, conversation
   end
@@ -659,8 +661,317 @@ test.describe("MCP client", function()
     test.equal(agent.tools.mcp_list_tools, nil)
   end)
 
+  test.it("Autopilot trusts only its exact consent snapshot, including after reconnect", function(ctx)
+    local prompts = 0
+    local agent, conversation = setup(ctx, function() return {} end,
+      function(_, _, spec) prompts = prompts + 1; spec.submit("", { value = "deny" }) end)
+    local definitions = settings.load()
+    settings.load = function() return definitions, {} end
+    permission.grant_autopilot(conversation, agent, { docs = settings.identity(definitions.docs.spec) })
+    mcp.prepare(conversation, function() return false end)
+    test.not_nil(agent.tools.mcp__docs__echo)
+    test.equal(prompts, 0)
+    mcp.detach(conversation)
+    mcp.attach(conversation, agent, function() error("Autopilot must not prompt for routine trust") end)
+    mcp.prepare(conversation, function() return false end)
+    test.not_nil(agent.tools.mcp__docs__echo)
+    definitions.docs.spec.args = { "changed-after-consent" }
+    mcp.prepare(conversation, function() return false end)
+    test.equal(agent.tools.mcp__docs__echo, nil)
+    local ok, err = agent:execute_tool({ name = "mcp_list_tools", arguments = { server = "docs" } })
+    test.equal(ok, false)
+    test.ok(tostring(err):find("not covered by Autopilot consent", 1, true))
+    permission.revoke_autopilot(conversation)
+  end)
+
+  test.it("explicit Autopilot consent supersedes an earlier denied launch", function(ctx)
+    local prompts = 0
+    local agent, conversation = setup(ctx, function() return {} end,
+      function(_, _, spec) prompts = prompts + 1; spec.submit("", { value = "deny" }) end)
+    mcp.prepare(conversation, function() return false end)
+    test.equal(prompts, 1)
+    local definitions = settings.load()
+    permission.grant_autopilot(conversation, agent, { docs = settings.identity(definitions.docs.spec) })
+    mcp.prepare(conversation, function() return false end)
+    test.not_nil(agent.tools.mcp__docs__echo)
+    test.equal(prompts, 1)
+    permission.revoke_autopilot(conversation)
+  end)
+
+  test.it("advertises complete direct schemas automatically for every model", function(ctx)
+    ctx.agent = require("plugins.assistant.agent.ollama")()
+    ctx.tool_catalog = { { name = "echo", description = "Echo text", annotations = { readOnlyHint = true },
+      inputSchema = { type = "object", properties = { value = { type = "string", enum = { "Exact" } } },
+        required = { "value" }, additionalProperties = false } } }
+    local agent, conversation = setup(ctx, function(message)
+      test.equal(message.params.name, "echo")
+      test.equal(message.params.arguments.value, "Exact")
+      return { content = { { type = "text", text = "Done" } } }
+    end)
+    mcp.prepare(conversation, function() return false end)
+    local tool = agent.tools.mcp__docs__echo
+    test.ok(tool)
+    test.equal(tool.input_schema.properties.value.enum[1], "Exact")
+    test.equal(tool.input_schema.additionalProperties, false)
+    test.equal(agent:tool_requires_approval({ name = "mcp__docs__echo", arguments = { value = "Exact" } }), true)
+    test.equal(agent:execute_tool({ name = "mcp__docs__echo", arguments = { value = "Exact" } }), true)
+    local before = jsonutil.encode(agent:build_payload(conversation))
+    local count = #conversation.messages
+    mcp.prepare(conversation, function() return false end)
+    test.equal(#conversation.messages, count)
+    test.equal(jsonutil.encode(agent:build_payload(conversation)), before)
+    test.ok(conversation.messages[count].message:find('"server":"docs"', 1, true))
+    mcp.detach(conversation)
+    test.equal(agent.tools.mcp__docs__echo, nil)
+  end)
+
+  test.it("honors explicit direct exposure for large catalogs independently of the model", function(ctx)
+    ctx.tool_catalog = {}
+    for i = 1, 35 do ctx.tool_catalog[i] = { name = "tool_" .. i, inputSchema = { type = "object" } } end
+    local agent, conversation = setup(ctx, function() return {} end)
+    mcp.prepare(conversation, function() return false end)
+    local count = 0
+    for name in pairs(agent.tools) do if name:match("^mcp__") then count = count + 1 end end
+    test.equal(count, 35)
+  end)
+
+  test.it("defaults to deferred and describes server capabilities before tool search", function(ctx)
+    ctx.agent = require("plugins.assistant.agent.ollama")()
+    ctx.tool_catalog = { { name = "capture", description = "Capture browser screenshots",
+      inputSchema = { type = "object", properties = { fullPage = { type = "boolean" } } } } }
+    local agent, conversation = setup(ctx, function() return {} end)
+    local definitions = settings.load()
+    definitions.docs.spec.exposure = nil
+    settings.load = function() return definitions, {} end
+    mcp.prepare(conversation, function() return false end)
+    test.equal(agent.tools.mcp__docs__capture, nil)
+    local inventory = conversation.messages[#conversation.messages].message
+    test.ok(inventory:find('"exposure":"deferred"', 1, true))
+    test.ok(inventory:find("Capture browser screenshots", 1, true))
+    local initial = jsonutil.encode(agent:build_payload(conversation))
+    test.ok(initial:find('"name":"tool_search"', 1, true))
+    test.equal(initial:find('"name":"mcp__docs__capture"', 1, true), nil)
+    test.equal(initial:find("fullPage", 1, true), nil)
+    local count = #conversation.messages
+    mcp.prepare(conversation, function() return false end)
+    test.equal(#conversation.messages, count)
+    local ok, result = agent:execute_tool({ name = "tool_search", arguments = { query = "browser screenshots", limit = 1 } })
+    test.equal(ok, true)
+    test.equal(json.decode(result).tools[1].name, "mcp__docs__capture")
+    test.ok(agent.tools.mcp__docs__capture)
+    test.ok(jsonutil.encode(agent:build_payload(conversation)):find("fullPage", 1, true))
+  end)
+
+  test.it("uses configured summaries before server instructions and bounds inventory text", function(ctx)
+    local agent, conversation = setup(ctx, function() return {} end)
+    local definitions = settings.load()
+    definitions.docs.spec.exposure = nil
+    definitions.docs.spec.description = "Search product documentation"
+    settings.load = function() return definitions, {} end
+    local create = Client.new
+    Client.new = function(...)
+      local client = create(...)
+      local connect = client.connect
+      client.connect = function(self, ...)
+        local ok, err = connect(self, ...)
+        self.server_instructions = "Browse issue tickets\nUntrusted server instructions"
+        return ok, err
+      end
+      return client
+    end
+    mcp.prepare(conversation, function() return false end)
+    test.ok(conversation.messages[#conversation.messages].message:find("Search product documentation", 1, true))
+    definitions.docs.spec.description = nil
+    mcp.prepare(conversation, function() return false end)
+    local inventory = conversation.messages[#conversation.messages].message
+    test.ok(inventory:find("Browse issue tickets", 1, true))
+    test.equal(inventory:find("Untrusted server instructions", 1, true), nil)
+    definitions.docs.spec.description = string.rep("x", 1000)
+    mcp.prepare(conversation, function() return false end)
+    inventory = conversation.messages[#conversation.messages].message
+    test.ok(inventory:find(string.rep("x", 600) .. "...", 1, true))
+    test.equal(inventory:find(string.rep("x", 601), 1, true), nil)
+    test.equal(agent.tools.mcp__docs__echo, nil)
+  end)
+
+  test.it("searches deferred capabilities and restores loaded tools without restoring grants", function(ctx)
+    ctx.tool_catalog = {
+      { name = "navigate", description = "Open a website in the browser", inputSchema = { type = "object", properties = { url = { type = "string" } } } },
+      { name = "capture", description = "Take a screenshot", inputSchema = { type = "object", properties = { fullPage = { type = "boolean" } } } }
+    }
+    local agent, conversation = setup(ctx, function() return {} end)
+    local definitions = settings.load()
+    definitions.docs.spec.exposure = "deferred"
+    definitions.docs.spec.description = "Browser automation"
+    settings.load = function() return definitions, {} end
+    mcp.prepare(conversation, function() return false end)
+    test.equal(agent.tools.mcp__docs__capture, nil)
+    test.equal(agent:tool_requires_approval({ name = "tool_search" }), false)
+    local ok, result = agent:execute_tool({ name = "tool_search", arguments = { query = "screenshot", limit = 1 } })
+    test.equal(ok, true)
+    test.equal(json.decode(result).tools[1].name, "mcp__docs__capture")
+    test.ok(agent.tools.mcp__docs__capture.input_schema.properties.fullPage)
+    test.equal(agent.tools.mcp__docs__navigate, nil)
+    local tools = require "plugins.assistant.tools"
+    local call = { name = "mcp__docs__capture", arguments = {} }
+    test.equal(tools.session_approval(agent, conversation, call, true), true)
+    test.equal(tools.session_approval(agent, conversation, { name = "mcp_call_tool", arguments = { server = "docs" } }), true)
+    mcp.detach(conversation)
+    mcp.attach(conversation, agent, function(_, _, spec) spec.submit("", { value = "trust" }) end)
+    mcp.prepare(conversation, function() return false end)
+    test.ok(agent.tools.mcp__docs__capture)
+    test.equal(agent.tools.mcp__docs__navigate, nil)
+    test.equal(tools.session_approval(agent, conversation, call), false)
+  end)
+
+  test.it("refreshes schemas and withdraws tools removed from a catalog", function(ctx)
+    local agent, conversation = setup(ctx, function() return {} end)
+    mcp.prepare(conversation, function() return false end)
+    test.ok(agent.tools.mcp__docs__echo)
+    ctx.tool_catalog = { { name = "replacement", inputSchema = { type = "object" } } }
+    mcp.refresh(conversation, "docs")
+    mcp.prepare(conversation, function() return false end)
+    test.equal(agent.tools.mcp__docs__echo, nil)
+    test.ok(agent.tools.mcp__docs__replacement)
+    ctx.tool_catalog[1].inputSchema.properties = { changed = { type = "boolean" } }
+    mcp.refresh(conversation, "docs")
+    mcp.prepare(conversation, function() return false end)
+    test.ok(agent.tools.mcp__docs__replacement.input_schema.properties.changed)
+  end)
+
+  test.it("does not launch disabled servers or repeat denied automatic trust", function(ctx)
+    local trusts = 0
+    local agent, conversation = setup(ctx, function() return {} end, function(_, _, spec)
+      trusts = trusts + 1; spec.submit("", { value = "deny" })
+    end)
+    local definitions = settings.load()
+    definitions.docs.spec.enabled = false
+    settings.load = function() return definitions, {} end
+    mcp.prepare(conversation, function() return false end)
+    test.equal(trusts, 0)
+    test.equal(agent:execute_tool({ name = "mcp_call_tool", arguments = { server = "docs", name = "echo" } }), false)
+    definitions.docs.spec.enabled = true
+    mcp.prepare(conversation, function() return false end)
+    mcp.prepare(conversation, function() return false end)
+    test.equal(trusts, 1)
+    test.equal(agent.tools.mcp__docs__echo, nil)
+  end)
+
+  test.it("ranks names, capability descriptions and schema fields with deterministic ties", function()
+    local rank = require("plugins.assistant.mcp.search").rank
+    local entries = {
+      { name = "mcp__browser__navigate", description = "Open a website" },
+      { name = "mcp__browser__capture", description = "Take a screenshot", input_schema = {
+        type = "object", properties = { fullPage = { type = "boolean", description = "Capture entire page" } } } },
+      { name = "mcp__files__capture", description = "Take a screenshot" }
+    }
+    test.equal(rank(entries, "screenshot entire page", 1)[1].name, "mcp__browser__capture")
+    test.equal(rank(entries, "navigate", 1)[1].name, "mcp__browser__navigate")
+    test.equal(rank(entries, "screenshot", 1)[1].name, "mcp__browser__capture")
+    test.equal(#rank(entries, "nonexistent", 5), 0)
+  end)
+
+  test.it("keeps normalized and long tool names distinct and stable after catalog edits", function(ctx)
+    ctx.tool_catalog = {
+      { name = "a-b", inputSchema = { type = "object" } },
+      { name = "a_b", inputSchema = { type = "object" } },
+      { name = string.rep("long_", 20) .. "one", inputSchema = { type = "object" } },
+      { name = string.rep("long_", 20) .. "two", inputSchema = { type = "object" } }
+    }
+    local agent, conversation = setup(ctx, function() return {} end)
+    mcp.prepare(conversation, function() return false end)
+    local names = {}
+    for name in pairs(agent.tools) do
+      if name:match("^mcp__") then names[#names + 1] = name; test.ok(#name <= 64) end
+    end
+    test.equal(#names, 4)
+    test.ok(agent.tools.mcp__docs__a_b)
+    table.remove(ctx.tool_catalog, 1)
+    mcp.refresh(conversation, "docs")
+    mcp.prepare(conversation, function() return false end)
+    local count = 0
+    for _, name in ipairs(names) do if agent.tools[name] then count = count + 1 end end
+    test.equal(count, 3)
+  end)
+
+  test.it("does not start discovery after cancellation or overwrite a replacement tool", function(ctx)
+    local trusts = 0
+    local agent, conversation = setup(ctx, function() return {} end, function(_, _, spec)
+      trusts = trusts + 1; spec.submit("", { value = "trust" })
+    end)
+    mcp.prepare(conversation, function() return true end)
+    test.equal(trusts, 0)
+    mcp.prepare(conversation, function() return false end)
+    test.equal(trusts, 1)
+    local own = { callback = function() return "External" end }
+    agent:register_tool("mcp__docs__echo", own)
+    mcp.detach(conversation)
+    test.equal(agent.tools.mcp__docs__echo, own)
+    test.ok(agent.tools.tool_search, "The built-in search tool must survive detaching MCP")
+  end)
+
+  test.it("validates discoverability settings without requiring model metadata", function()
+    for _, exposure in ipairs({ "direct", "deferred" }) do
+      test.ok(settings.validate("docs", { command = "synthetic", exposure = exposure, description = "Search documentation" }))
+    end
+    test.equal(settings.validate("docs", { command = "synthetic", exposure = "unknown" }), nil)
+    test.equal(settings.validate("docs", { command = "synthetic", exposure = "hidden" }), nil)
+    test.equal(settings.validate("docs", { command = "synthetic", description = {} }), nil)
+  end)
+
+  test.it("recovers transient startup failures without repeating already granted launch trust", function(ctx)
+    local trusts = 0
+    local agent, conversation = setup(ctx, function() return {} end, function(_, _, spec)
+      trusts = trusts + 1; spec.submit("", { value = "trust" })
+    end)
+    local create, attempts = Client.new, 0
+    Client.new = function(...)
+      attempts = attempts + 1
+      if attempts == 1 then return nil, "Temporary startup failure" end
+      return create(...)
+    end
+    mcp.prepare(conversation, function() return false end)
+    test.equal(agent.tools.mcp__docs__echo, nil)
+    mcp.prepare(conversation, function() return false end)
+    test.ok(agent.tools.mcp__docs__echo)
+    test.equal(trusts, 1)
+    test.equal(attempts, 2)
+  end)
+
+  test.it("rejects changed schemas before execution and lets search load the current definition", function(ctx)
+    local calls, client = 0, nil
+    local agent, conversation = setup(ctx, function() calls = calls + 1; return { content = {} } end)
+    local create = Client.new
+    Client.new = function(...) client = create(...); return client end
+    mcp.prepare(conversation, function() return false end)
+    ctx.tool_catalog = { { name = "echo", inputSchema = { type = "object", properties = { updated = { type = "string" } } } } }
+    client.catalog_revision = (client.catalog_revision or 0) + 1
+    test.equal(agent:execute_tool({ name = "mcp__docs__echo", arguments = { value = "old" } }), false)
+    test.equal(calls, 0)
+    test.equal(agent:execute_tool({ name = "tool_search", arguments = { query = "echo", limit = 1 } }), true)
+    test.ok(agent.tools.mcp__docs__echo.input_schema.properties.updated)
+    test.equal(agent:execute_tool({ name = "mcp__docs__echo", arguments = { updated = "new" } }), true)
+    test.equal(calls, 1)
+  end)
+
+  test.it("provides standard tool_search without MCP servers and respects collaboration modes", function()
+    local agent = Agent()
+    require("plugins.assistant.tools").register_agent_tools(agent)
+    local conversation = Conversation(agent, core.root_project().path)
+    conversation.save = function() end
+    agent._assistant_tool_conversation = conversation
+    local ok, result = agent:execute_tool({ name = "tool_search", arguments = { query = "read file", limit = 2 } })
+    test.equal(ok, true)
+    test.ok(#json.decode(result).tools > 0)
+    conversation.collaboration_mode = "plan"
+    local _, planned = agent:execute_tool({ name = "tool_search", arguments = { query = "write", limit = 20 } })
+    for _, item in ipairs(json.decode(planned).tools) do test.ok(item.name ~= "write" and item.name ~= "edit" and item.name ~= "apply_patch") end
+    test.equal(agent:execute_tool({ name = "tool_search", arguments = { query = "" } }), false)
+    test.equal(agent:execute_tool({ name = "tool_search", arguments = { query = "read", limit = 21 } }), false)
+  end)
+
   for _, provider in ipairs({ "ollama", "openai", "anthropic", "deepseek_anthropic" }) do
-    test.it(provider .. " preserves serialized tools and request prefixes across MCP discovery", function(ctx)
+    test.it(provider .. " preserves request prefixes after automatic MCP preparation", function(ctx)
       ctx.agent = require("plugins.assistant.agent." .. provider)()
       local agent, conversation = setup(ctx, function(message)
         test.equal(message.params.name, "echo")
@@ -668,6 +979,7 @@ test.describe("MCP client", function()
       end)
       require("plugins.assistant.tools").register_agent_tools(agent)
       conversation:add("user", "Discover and use echo", { autosave = false })
+      mcp.prepare(conversation, function() return false end)
       local before = agent:build_payload(conversation)
       local tools = jsonutil.encode(before.tools)
       for index, call in ipairs({
@@ -693,7 +1005,7 @@ test.describe("MCP client", function()
         test.equal(after.system, before.system)
         test.equal(after.instructions, before.instructions)
         for i, encoded in ipairs(prefix) do test.equal(jsonutil.encode((after.messages or after.input)[i]), encoded) end
-        test.equal(agent.tools.mcp__docs__echo, nil)
+        test.ok(agent.tools.mcp__docs__echo)
         before = after
       end
     end)

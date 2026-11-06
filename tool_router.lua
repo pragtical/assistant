@@ -1,10 +1,21 @@
 local core = require "core"
 local common = require "core.common"
+local config = require "core.config"
 local permission = require "plugins.assistant.permission"
 
 ---Selects and classifies assistant tools for collaboration modes.
 ---@class assistant.tool_router
 local tool_router = {}
+
+local WEB_TOOLS = { web_search = true, web_fetch = true, web_find = true }
+
+---Apply live configuration to built-in tool exposure and execution.
+---@param name string
+---@return boolean
+function tool_router.tool_enabled(name)
+  return not WEB_TOOLS[name] or rawget(_G, "net") ~= nil
+    and (config.plugins.assistant or {}).web_search_tools == true
+end
 
 local PLAN_TOOL_NAMES = {
   conversation_history = true,
@@ -23,6 +34,7 @@ local PLAN_TOOL_NAMES = {
   search_memory = true,
   time = true,
   tool_catalog = true,
+  tool_search = true,
   web_fetch = true,
   web_find = true,
   web_search = true
@@ -46,6 +58,7 @@ local IMPLEMENTATION_TOOL_NAMES = {
   exec_status = true,
   interrupt_exec = true,
   send_eof = true,
+  tool_search = true,
   update_plan = true,
   web_fetch = true,
   web_find = true,
@@ -76,6 +89,7 @@ local BUILTIN_TOOL_NAMES = {
   send_eof = true,
   time = true,
   tool_catalog = true,
+  tool_search = true,
   update_plan = true,
   web_fetch = true,
   web_find = true,
@@ -112,7 +126,7 @@ end
 local function selected_names(tools, allowed)
   local names = {}
   for name in pairs(allowed or {}) do
-    if tools[name] then table.insert(names, name) end
+    if tools[name] and tool_router.tool_enabled(name) then table.insert(names, name) end
   end
   for name in pairs(tools or {}) do
     if not BUILTIN_TOOL_NAMES[name] then table.insert(names, name) end
@@ -161,6 +175,12 @@ function tool_router.tool_names_for_mode(agent, conversation)
   if mode == "implementation" or mode == nil then
     return selected_names(agent.tools or {}, implementation_tool_names(agent))
   end
+  local names = {}
+  for name in pairs(agent.tools or {}) do
+    if tool_router.tool_enabled(name) then names[#names + 1] = name end
+  end
+  table.sort(names)
+  return names
 end
 
 ---Handle classify tool call.

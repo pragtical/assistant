@@ -98,9 +98,12 @@ function Kimi:generation_budget_field()
   return is_k3(self.model) and "max_completion_tokens" or "max_tokens"
 end
 
-function Kimi:build_compact_payload(conversation)
+---@param conversation assistant.Conversation
+---@param source string|nil Optional checkpoint section.
+---@return table
+function Kimi:build_compact_payload(conversation, source)
   self:sync_context(conversation)
-  return self:prepare_payload(Kimi.super.build_compact_payload(self, conversation))
+  return self:prepare_payload(Kimi.super.build_compact_payload(self, conversation, source))
 end
 
 function Kimi:build_title_payload(prompt)

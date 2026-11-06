@@ -10,6 +10,7 @@ local tool_context = require "plugins.assistant.tool_context"
 local transport = require "plugins.assistant.backend.transport"
 local Tool = require "plugins.assistant.tool"
 local Terminal = require "plugins.assistant.backend.acp_terminal"
+local permission = require "plugins.assistant.permission"
 
 ---Agent Client Protocol backend.
 ---@class assistant.backend.AcpBackend : assistant.Backend
@@ -1293,6 +1294,15 @@ function AcpBackend:handle_client_request(agent, conversation, msg, state, callb
     }
     state.pending_requests[request_id] = request
     self.pending_requests[request_id] = { agent = agent, conversation = conversation, request = request }
+    if permission.autopilot(agent, conversation) then
+      for _, option in ipairs(options or {}) do
+        if type(option) == "table" and option.kind == "allow_once" and type(option.optionId) == "string" then
+          request.autopilot_option_id = option.optionId
+          self:resolve_approval(agent, conversation, request, "accept")
+          return true
+        end
+      end
+    end
     set_status(conversation, "waiting for approval")
     add_activity(conversation, "Permission requested: " .. request.title .. "\n" .. request.body, "permission:" .. tostring(request_id))
     emit_update(callback, state, state.response, {
@@ -1312,6 +1322,10 @@ function AcpBackend:request_local_action(agent, conversation, msg, state, callba
     body = body, state = state, local_action = run }
   state.pending_requests[id] = request
   self.pending_requests[id] = { agent = agent, conversation = conversation, request = request }
+  if permission.autopilot(agent, conversation) then
+    self:resolve_approval(agent, conversation, request, "accept")
+    return
+  end
   set_status(conversation, "waiting for approval")
   emit_update(callback, state, state.response, {
     event = "approval_request", partial = true, request = request
@@ -2068,7 +2082,7 @@ function AcpBackend:resolve_approval(agent, conversation, request, decision, cal
     return
   end
   local denied = approval_denied(decision)
-  local option_id = approval_option_id(request.options, not denied)
+  local option_id = not denied and request.autopilot_option_id or approval_option_id(request.options, not denied)
   local result = option_id and {
     outcome = {
       outcome = "selected",

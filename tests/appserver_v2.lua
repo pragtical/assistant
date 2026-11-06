@@ -7,6 +7,7 @@ local jsonutil = require "plugins.assistant.jsonutil"
 local Codex = require "plugins.assistant.agent.codex"
 local Backend = require "plugins.assistant.backend.appserver"
 local Conversation = require "plugins.assistant.conversation"
+local permission = require "plugins.assistant.permission"
 
 local backends = {}
 local function event(method, params) return { method = method, params = params } end
@@ -56,6 +57,75 @@ test.describe("Codex app-server v2 integration", function()
     for _, backend in ipairs(backends) do backend:close() end
     backends = {}; config.plugins.assistant.reasoning_activity_messages = old_reasoning
   end)
+
+  test.it("uses native Autopilot approvals per turn without widening the sandbox", function()
+    local turns = 0
+    local backend, agent, conversation, proc = fixture(function(request)
+      if request.method == "turn/start" then
+        turns = turns + 1
+        return { result(request, { turn = { id = "turn" } }), completed() }
+      end
+    end)
+    permission.grant_autopilot(conversation, agent)
+    conversation:add("user", "Do the task", { autosave = false })
+    backend:send(agent, conversation, function() end)
+    coroutine.yield(0.2)
+    test.equal(turns, 1)
+    local starts = {}
+    for _, request in ipairs(proc.writes) do
+      if request.method == "thread/start" or request.method == "turn/start" then
+        test.equal(request.params.approvalPolicy, "never")
+        if request.method == "turn/start" then test.equal(request.params.sandboxPolicy.type, "workspaceWrite") end
+        starts[#starts + 1] = request
+      end
+    end
+    test.equal(#starts, 2)
+    permission.revoke_autopilot(conversation)
+    conversation:add("user", "Next task", { autosave = false })
+    backend:send(agent, conversation, function() end)
+    coroutine.yield(0.2)
+    test.equal(turns, 2)
+    for index = #proc.writes, 1, -1 do
+      if proc.writes[index].method == "turn/start" then
+        test.same(proc.writes[index].params.approvalPolicy, agent.approval_policy)
+        break
+      end
+    end
+  end)
+
+  for _, supported in ipairs({ true, false }) do
+    test.it("refreshes permissions before queued turns (settings supported=" .. tostring(supported) .. ")", function()
+      local queued, updates = 0, 0
+      local backend, agent, conversation = fixture(function(request)
+        if request.method == "turn/start" then
+          return { result(request, { turn = { id = "turn" } }), completed() }
+        elseif request.method == "thread/settings/update" then
+          updates = updates + 1
+          test.ok(type(request.params.approvalPolicy) == "table")
+          return { supported and result(request) or error_reply(request, -32601, "Unsupported") }
+        elseif request.method == "thread/queue/start" then
+          queued = queued + 1
+          return { result(request, { turn = { id = "turn" } }),
+            event("item/agentMessage/delta", { threadId = "thread", turnId = "turn", itemId = "answer", delta = "Done" }), completed() }
+        end
+      end)
+      permission.grant_autopilot(conversation, agent)
+      conversation:add("user", "Initial task", { autosave = false })
+      backend:send(agent, conversation, function() end)
+      coroutine.yield(0.2)
+      permission.revoke_autopilot(conversation)
+      backend.start_queued_id = "queued"
+      local finished, success
+      backend:send(agent, conversation, function(ok, _, _, meta)
+        if not ok or meta and meta.done then finished, success = true, ok end
+      end)
+      coroutine.yield(0.2)
+      test.equal(updates, 1)
+      test.equal(queued, supported and 1 or 0)
+      test.equal(finished, true)
+      test.equal(success, supported)
+    end)
+  end
 
   test.it("keeps reading idle title, usage and account notifications", function()
     local backend, agent, conversation, proc = fixture()

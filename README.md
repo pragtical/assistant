@@ -14,12 +14,12 @@ the upcoming 3.15.0 release; install that updated core module when using 3.14.
 - Markdown conversations and a Markdown-highlighted prompt editor.
 - Ollama, llama.cpp server, LM Studio, OpenAI, Anthropic, DeepSeek, Kimi,
   Codex app-server, and ACP agents including GitHub Copilot.
-- Streaming responses, planning and implementation modes, and inline questions
+- Streaming responses, Agent, Plan, and Autopilot modes, and inline questions
   and permissions with keyboard and mouse controls.
 - Project-local sessions and memories, generated titles, context compaction,
   and access to earlier conversation history after compaction.
 - Prompt queueing, sent-prompt history, and file/project-path insertion.
-- Optional browser-based web search and page reading.
+- HTTP web search and page reading; browser automation through MCP servers.
 
 ## Tools
 
@@ -32,6 +32,29 @@ Available tools depend on the provider, model, and collaboration mode:
 - Git: `git_status`, `git_diff`
 - Interaction: `conversation_history`, `tool_catalog`, `time`, `update_plan`,
   `request_user_input`
+
+## Conversation Modes
+
+Choose a mode in the conversation toolbar:
+
+- **Agent** implements tasks with the normal tool approval prompts.
+- **Plan** explores without changing project files, then proposes a plan.
+- **Autopilot** implements tasks without routine approval prompts after you
+  explicitly enable it for that open conversation. Its confirmation also lists
+  the host-managed MCP server configurations being trusted.
+
+Autopilot can run commands, edit or delete files, and use network tools with
+your account access. It is not a sandbox. File-tool path checks still apply;
+Codex keeps its configured sandbox and may refuse restricted actions. ACP
+permissions are approved only when an explicit one-time allow is offered.
+New or changed MCP configurations are not trusted automatically. Questions,
+authentication, and mandatory human checkpoints still need your input.
+
+Cancel stops the current turn without changing the selected mode or revoking
+Autopilot. Close the conversation or select another mode to revoke Autopilot.
+Changing away during a turn cancels that turn; already-running commands or
+external effects cannot be undone. Saved or reopened conversations require
+fresh consent and do not retain Autopilot authorization.
 
 ## Project Context
 
@@ -60,7 +83,7 @@ The plugin is configured through `config.plugins.assistant`. Common options:
   `acp`, `copilot`, `anthropic`, `deepseek`, `deepseek_anthropic`, or `kimi`)
 - `agents`: per-agent settings, also configurable with
   `assistant.configure_agent(name, options)`
-- `stream`: streaming responses
+- `stream`: streaming responses (enabled by default)
 - `reasoning_effort`: global reasoning preference; provider options may differ
 - `send_max_tokens`, `send_max_tokens_amount`: output limits
 - `auto_compact`: conversation checkpoint compaction
@@ -158,10 +181,23 @@ must contain the complete header value, including `Bearer` when required.
 Literal credentials are not accepted in imported JSON. OAuth sign-in is not
 implemented yet; use an environment-backed credential for protected endpoints.
 
-HTTP and Anthropic agents can discover MCP tools, resources, templates, and
-prompts. Discovery returns complete tool schemas in its result without changing
-the provider's top-level tool list. All discovered tools run through the fixed
-`mcp_call_tool` dispatcher using their server, name, and arguments. Choose Allow
+HTTP and Anthropic agents automatically discover MCP tools after server trust,
+before sending the first model request. Servers default to deferred exposure:
+the model receives their names, tool counts, and short descriptions of what they
+offer, then uses `tool_search` to load the relevant full schemas. Summaries use
+your Server Description, server instructions, or examples from the tool catalog.
+Resources, templates, and
+prompts remain available through the MCP discovery tools.
+
+Choose Direct in the server's Tool Exposure field (or set `exposure = "direct"`)
+to advertise all its tool schemas immediately. The standard `tool_search(query, limit?)` tool finds
+capabilities across names, descriptions, schema fields, and server descriptions,
+then loads matching schemas for direct calls. It works through ordinary tool
+calling, without model-native search support. Loaded tools are restored when a
+conversation resumes. Disable a server to prevent automatic connection and
+model tool use.
+Direct tools use names such as `mcp__docs__search`; the `mcp_call_tool` dispatcher
+remains available for explicit discovery workflows. Choose Allow
 for a single call, or Allow for session to approve all operations on that call's MCP
 server for the open conversation. This includes writes and code execution;
 other servers remain unapproved. Session grants are not saved and expire when
@@ -175,68 +211,15 @@ over stdio or Streamable HTTP. Deprecated HTTP+SSE endpoints are not supported.
 Codex and ACP/Copilot continue to use their providers' native MCP configuration;
 Assistant does not duplicate or modify those provider-managed servers.
 
-## Optional Browser Search
+## Web Access
 
-HTTP search is the default and needs no browser dependencies. Browser search
-is optional on Linux, macOS, and Windows, subject to Playwright's supported OS
-versions and architectures.
-
-Open Tools > Assistant > Browser Search Setup, or run
-`assistant:browser-search-setup`, for dependency checks, installation
-instructions, download progress, repair, runtime removal, and profile reset.
-Select Browser in Web Search Provider, then DuckDuckGo (the default), Google,
-Bing, Brave, or a custom engine. Custom engines need an HTTPS URL containing
-one `{query}` placeholder and JSON CSS selectors named `rows`, `title`, `link`,
-and optionally `snippet`.
-
-Browser mode applies to `web_search`, `web_fetch`, and `web_find`. It returns
-rendered page text rather than raw HTML and supports public HTTPS GET requests.
-Custom headers, request bodies, and other methods require HTTP mode. Missing
-dependencies or inaccessible sites produce errors, never silent transport or
-engine changes.
-
-Visible mode with bundled Chromium is the default. Browser Channel can instead
-use separately installed stable Google Chrome or Microsoft Edge. Install those
-yourself, then use Check Again after choosing the channel. Browser Search Delay
-defaults to three seconds between search starts and is configurable from 0 to
-60 seconds. This limits bursts; it does not prevent CAPTCHAs.
-
-For manual setup, install Node.js 22 or newer, then run in `browser-helper/`:
-
-```sh
-npm ci --ignore-scripts
-npx playwright install chromium
-```
-
-The setup view lists required Linux system libraries; privileged packages are
-never installed automatically. No search API key or personal Chrome installation
-is required. Managed downloads require published runtime/browser bundles;
-until those are available, use manual setup.
-
-### Verification And Privacy
-
-Browser access requires explicit permission, including third-party page
-resources. A CAPTCHA or consent page pauses the tool and offers Open Browser,
-Resume, and Cancel. Complete verification, leave the browser open (minimizing
-is fine), then choose Resume and Submit in the conversation. Closing the
-browser while a search is pending cancels that search.
-
-Human verification requires a graphical desktop. Visible mode is recommended
-for challenged sites: switching a headless browser to visible can restart
-verification. After verification, headless mode minimizes the visible window;
-explicit Visible mode leaves it visible. No mode guarantees access or bypasses
-site restrictions.
-
-Profiles are separate from personal browsing and isolated by project and
-browser channel. Enable Persist Dedicated Browser Profiles to retain cookies
-across browser/editor restarts; sites can still request verification again.
-Otherwise profiles are temporary. Visible sessions stay open until closed or
-the editor exits; headless sessions close after two idle minutes.
-
-Cookies and profile data are not sent to the model or saved in conversations.
-Private-network navigation, downloads, popups, and WebSockets are blocked.
-These protections are not an OS network sandbox or a guarantee against DNS
-rebinding.
+Built-in `web_search`, `web_fetch`, and `web_find` are disabled by default.
+Enable Web Search Tools in Assistant settings, or set
+`config.plugins.assistant.web_search_tools = true`, to expose them to agents.
+They use HTTP and require no browser runtime. Configure Web Search URL for a
+search page or JSON endpoint. This toggle does not affect MCP tools.
+For browser automation, rendered pages, or interactive verification, register
+a browser-capable MCP server through Tools > Assistant > MCP Servers.
 
 ## Prompt Queue And Titles
 
@@ -253,9 +236,11 @@ Stopping a turn or receiving an error preserves queued prompts and pauses
 automatic sending. Restored editor sessions also keep pending prompts paused.
 Resume the queue explicitly when ready.
 
-Supported providers generate titles for untitled conversations when idle,
-including after interruption, failure, or reopening. Failed title requests retry
-automatically; manual titles are never replaced.
+Supported HTTP providers generate a title from the initial prompt before
+starting the main task. A failed title request does not prevent the task from
+starting. Missing titles also retry when idle, including after interruption,
+failure, or reopening. Manual titles are never replaced; native provider title
+handling remains provider-owned.
 
 ## Context Compaction
 
@@ -264,10 +249,24 @@ history remains visible and saved; tool-capable agents can use
 `conversation_history` to retrieve earlier messages after compaction. This does
 not grant access to other conversations, private provider context, or raw logs.
 Failed local compaction leaves the active context unchanged.
+If the provider rejects a checkpoint prompt as too large, the assistant
+summarizes smaller sections and combines them into one checkpoint. Original
+history is unchanged. Failed automatic compaction stops the pending turn
+instead of sending the same uncompacted context.
 
 Automatic local compaction defaults to 85% of a known context window, controlled
 by `auto_compact_threshold`. For a 1,000,000-token window, that is approximately
 850,000 tokens used, subject to the minimum new-message setting.
+HTTP and Anthropic workflows also check before the next model continuation
+after a completed tool batch. They pause, checkpoint, and resume the same task
+without another user prompt. Running tools, approvals, questions, and streamed
+responses are not interrupted. Usage is provider-reported, so the threshold is
+checked at safe boundaries rather than enforced at an exact token count.
+
+If a model request is rejected for size/context overflow before generation,
+automatic compaction can recover it once at that step without rerunning tools.
+Disabling `auto_compact` disables this recovery as well. Codex and ACP native
+compaction remain provider-managed.
 
 When usage is reported but the window is unknown,
 `auto_compact_max_input_tokens` is the fallback trigger (default 200,000), subject
@@ -314,7 +313,6 @@ its capabilities.
 
 - `assistant:configure`
 - `assistant:mcp-servers`
-- `assistant:browser-search-setup`
 - `assistant:new-conversation`
 - `assistant:select-agent-new-conversation`
 - `assistant:list-conversations`

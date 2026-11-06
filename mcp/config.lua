@@ -4,12 +4,12 @@ local json = require "core.json"
 local storage = require "core.storage"
 local jsonutil = require "plugins.assistant.jsonutil"
 
-local M = { defaults = { timeout = 120, connection_timeout = 30,
+local M = { defaults = { exposure = "deferred", timeout = 120, connection_timeout = 30,
   max_timeout = 600, reset_timeout_on_progress = true } }
 local fields = { enabled = true, transport = true, command = true, args = true,
   cwd = true, url = true, env_from_env = true, headers_from_env = true,
   timeout = true, connection_timeout = true, max_timeout = true,
-  reset_timeout_on_progress = true, approval = true }
+  reset_timeout_on_progress = true, approval = true, exposure = true, description = true }
 
 local function document(value)
   if type(value) ~= "table" or value.version ~= 1 or type(value.servers) ~= "table" then
@@ -46,6 +46,12 @@ function M.validate(id, spec)
   local result = common.merge({}, spec)
   result.transport = result.transport or (spec.command and "stdio" or "streamable_http")
   if result.enabled ~= nil and type(result.enabled) ~= "boolean" then return nil, "enabled must be boolean" end
+  if result.exposure ~= nil and result.exposure ~= "direct" and result.exposure ~= "deferred" then
+    return nil, "exposure must be direct or deferred"
+  end
+  if result.description ~= nil and (type(result.description) ~= "string" or #result.description > 2000) then
+    return nil, "description must be a string of at most 2000 bytes"
+  end
   if result.approval and result.approval ~= "ask" then return nil, "MCP calls require approval" end
   if not strings(result.env_from_env) or not strings(result.headers_from_env) then
     return nil, "Credential bindings must map names to environment variable names"

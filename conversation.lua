@@ -1024,6 +1024,7 @@ end
 local function tool_call_id(msg)
   local meta = msg and msg.meta or nil
   local call = meta and meta.call or nil
+  if meta and meta.provider_only and not call then return nil end
   local id = call and call.id
   if id and id ~= "" then return tostring(id) end
   local provider = meta and meta.provider_message or nil
@@ -1196,8 +1197,9 @@ function Conversation:record_local_compaction(summary, metadata)
 end
 
 ---Build checkpoint input from active context, independently of transcript visibility.
+---@param message_count integer|nil Source snapshot boundary; omit for current history.
 ---@return string
-function Conversation:to_compaction_markdown()
+function Conversation:to_compaction_markdown(message_count)
   local parts = {}
   local compaction = self.local_compaction
   local cutoff = compaction and tonumber(compaction.message_count) or 0
@@ -1208,7 +1210,7 @@ function Conversation:to_compaction_markdown()
   end
   local plan = checkpoint_plan(self.assistant_plan)
   if plan then parts[#parts + 1] = "## Latest task plan state\n\n" .. plan end
-  local count = #self.messages
+  local count = math.min(message_count or #self.messages, #self.messages)
   for index = 1, count do
     local message = self.messages[index]
     local meta = message.meta or {}

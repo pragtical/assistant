@@ -14,6 +14,8 @@ local Backend = Object:extend()
 
 Backend.QUEUED_CONTINUATION = "Continue the task, taking the newly queued user messages into account. "
   .. "Follow any changes of direction or requests to stop instead of continuing outdated work."
+Backend.COMPACTION_CONTINUATION = "Continue the unfinished task from the checkpoint and recent user requests. "
+  .. "Do not repeat completed tool actions. Follow newer user instructions, including changes of direction or requests to stop."
 
 ---Create a new instance.
 ---@param name string|nil

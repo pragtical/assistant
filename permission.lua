@@ -8,6 +8,62 @@ local common = require "core.common"
 ---@class assistant.permission
 local permission = {}
 
+-- Consent is deliberately outside serialized conversation and agent state.
+local grants = setmetatable({}, { __mode = "k" })
+
+---Record explicit UI consent, never model- or transcript-supplied authority.
+---@param conversation assistant.Conversation
+---@param agent assistant.Agent
+---@param servers table<string, string>?
+function permission.grant_autopilot(conversation, agent, servers)
+  local snapshot = {}
+  for id, identity in pairs(servers or {}) do snapshot[id] = identity end
+  grants[conversation] = { agent = agent, project = conversation.project_dir, servers = snapshot }
+end
+
+---@param conversation assistant.Conversation
+function permission.revoke_autopilot(conversation)
+  grants[conversation] = nil
+end
+
+---@param agent assistant.Agent
+---@param conversation assistant.Conversation?
+---@return boolean
+function permission.autopilot(agent, conversation)
+  local grant = conversation and grants[conversation]
+  return grant ~= nil and grant.agent == agent and grant.project == conversation.project_dir
+    and agent:normalize_collaboration_mode(conversation.collaboration_mode) ~= "plan"
+end
+
+---@param agent assistant.Agent
+---@param conversation assistant.Conversation
+---@param id string
+---@param identity string
+---@return boolean
+function permission.autopilot_server(agent, conversation, id, identity)
+  return permission.autopilot(agent, conversation) and grants[conversation].servers[id] == identity
+end
+
+---@param agent assistant.Agent
+---@param conversation assistant.Conversation
+---@return string|table|nil
+function permission.approval_policy(agent, conversation)
+  return permission.autopilot(agent, conversation) and "never" or agent.approval_policy
+end
+
+---Confirm an approved tool's internal operations without granting path escapes.
+---@param agent assistant.Agent
+---@param conversation assistant.Conversation
+---@return fun(action: string): boolean
+function permission.tool_confirmation(agent, conversation)
+  local grant = permission.autopilot(agent, conversation) and grants[conversation]
+  return function(action)
+    if not grant then return true end
+    return grants[conversation] == grant and permission.autopilot(agent, conversation)
+      and action ~= "read_path" and action ~= "write_path"
+  end
+end
+
 local READ_ONLY_COMMANDS = {
   basename = true,
   cat = true,

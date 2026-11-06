@@ -4007,7 +4007,7 @@ test.describe("assistant http backend", function()
     test.equal(conversation.messages[#conversation.messages].message:find("outside.txt", 1, true) ~= nil, true)
   end)
 
-  test.it("suppresses repeated identical tool calls after one execution", function()
+  test.it("executes every identical tool call and returns fresh results", function()
     local restore_background_threads = run_background_threads_immediately()
     local old_post = http.post
     local calls = 0
@@ -4017,7 +4017,7 @@ test.describe("assistant http backend", function()
     http.post = function(_, _, _, options)
       calls = calls + 1
       if calls == 2 then second_body = json.decode(options.body) end
-      if calls == 1 or calls == 2 then
+      if calls <= 6 then
         options.on_done(true, nil, {
           choices = {
             {
@@ -4032,7 +4032,7 @@ test.describe("assistant http backend", function()
         third_body = json.decode(options.body)
         options.on_done(true, nil, {
           choices = {
-            { message = { content = "listed once" } }
+            { message = { content = "listed six times" } }
           }
         }, { status = 200 })
       end
@@ -4042,7 +4042,7 @@ test.describe("assistant http backend", function()
     agent:register_tool("list", {
       callback = function()
         executed = executed + 1
-        return "a.lua\nb.lua"
+        return "a.lua\nb.lua\nexecution " .. executed
       end,
       read_only = true,
       params = {
@@ -4068,8 +4068,8 @@ test.describe("assistant http backend", function()
     http.post = old_post
     restore_background_threads()
     test.equal(asked, false)
-    test.equal(executed, 1)
-    test.equal(response, "listed once")
+    test.equal(executed, 6)
+    test.equal(response, "listed six times")
     test.equal(second_body.messages[#second_body.messages].role, "tool")
     test.equal(second_body.messages[#second_body.messages].content:find("Use this result to answer", 1, true), nil)
     test.equal(third_body.messages[#third_body.messages].role, "tool")
@@ -4078,12 +4078,12 @@ test.describe("assistant http backend", function()
       true
     )
     test.equal(
-      third_body.messages[#third_body.messages].content:find("Repeated tool call skipped", 1, true),
-      nil
+      third_body.messages[#third_body.messages].content:find("execution 6", 1, true) ~= nil,
+      true
     )
   end)
 
-  test.it("returns cached results for repeated identical tool calls after an intervening different tool call", function()
+  test.it("executes identical reads again after an intervening different tool call", function()
     local restore_background_threads = run_background_threads_immediately()
     local old_post = http.post
     local calls = 0
@@ -4156,12 +4156,12 @@ test.describe("assistant http backend", function()
 
     http.post = old_post
     restore_background_threads()
-    test.equal(reads, 1)
+    test.equal(reads, 2)
     test.equal(lists, 1)
     test.equal(response, "done")
   end)
 
-  test.it("treats literal regex and plain searches as repeated inspections", function()
+  test.it("executes regex and plain searches separately without argument normalization", function()
     local restore_background_threads = run_background_threads_immediately()
     local old_post = http.post
     local calls = 0
@@ -4224,7 +4224,7 @@ test.describe("assistant http backend", function()
 
     http.post = old_post
     restore_background_threads()
-    test.equal(searches, 1)
+    test.equal(searches, 2)
     test.equal(response, "done")
   end)
 

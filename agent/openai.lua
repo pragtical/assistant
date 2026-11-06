@@ -107,15 +107,16 @@ end
 
 ---Build compact payload.
 ---@param conversation assistant.Conversation
+---@param source string|nil Optional checkpoint section.
 ---@return table payload
-function OpenAI:build_compact_payload(conversation)
+function OpenAI:build_compact_payload(conversation, source)
   local max_tokens = self:generation_budget(conversation)
   local payload = {
     model = self.model,
     input = {
       {
         role = "user",
-        content = self:get_compact_prompt(conversation:to_compaction_markdown())
+        content = self:get_compact_prompt(source or conversation:to_compaction_markdown())
       }
     },
     instructions = "You summarize coding assistant conversations so future turns can continue with enough context.",
@@ -194,10 +195,10 @@ function OpenAI:generate_tools_info(selected)
   local names = {}
   if type(selected) == "table" then
     for _, name in ipairs(selected) do
-      if self.tools[name] then table.insert(names, name) end
+      if self.tools[name] and self:tool_is_enabled(name) then table.insert(names, name) end
     end
   else
-    for name in pairs(self.tools) do table.insert(names, name) end
+    for name in pairs(self.tools) do if self:tool_is_enabled(name) then table.insert(names, name) end end
   end
   table.sort(names)
   for _, name in ipairs(names) do

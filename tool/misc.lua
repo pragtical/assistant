@@ -1,4 +1,5 @@
 local context = require "plugins.assistant.tool_context"
+local config = require "core.config"
 local Tool = require "plugins.assistant.tool"
 
 ---Miscellaneous assistant interaction and planning tools.
@@ -71,6 +72,7 @@ function misctools.tool_catalog(category, selected_names, tools)
       { "forget", "forget(id) - delete an exact memory id when it is wrong, obsolete, superseded, or no longer applicable" }
     },
     interaction = {
+      { "tool_search", "tool_search(query, limit?) - find tools by capability and load deferred tool schemas" },
       { "conversation_history", "conversation_history(query?, offset?, limit?, text_offset?, end_index?) - search/page the current original transcript, including pre-compaction messages" },
       { "request_user_input", "request_user_input(questions) - ask the user structured questions" },
       { "implement_plan", "implement_plan() - ask whether to switch from Plan mode to Implementation mode and start implementing" },
@@ -84,7 +86,7 @@ function misctools.tool_catalog(category, selected_names, tools)
   end
   table.sort(groups.mcp, function(a, b) return a[1] < b[1] end)
   local order = { "web", "files", "edit", "shell", "git", "memory", "interaction", "mcp" }
-  if not rawget(_G, "net") then
+  if not rawget(_G, "net") or (config.plugins.assistant or {}).web_search_tools ~= true then
     groups.web = nil
     order = { "files", "edit", "shell", "git", "memory", "interaction", "mcp" }
   end
@@ -173,6 +175,23 @@ function misctools.implement_plan()
 end
 
 misctools.tools = {
+  Tool:new({
+    name = "tool_search",
+    build = function(_, agent)
+      return { callback_arguments = true, callback = function(args)
+        return require("plugins.assistant.mcp").search(agent, agent._assistant_tool_conversation, args)
+      end }
+    end,
+    description = "Find tools by capability, name, or description and return their full input schemas. Matching deferred MCP tools become directly callable on your next request. For MCP tool discovery always use tool_search. The server inventory describes available capabilities. Use already advertised tools directly; search when a needed tool is missing or unclear.",
+    read_only = true,
+    compact_activity_markdown = function(call, status)
+      return "**Finding tools**: " .. Tool.ticked(call and call.arguments and call.arguments.query or "") .. Tool.status_suffix(status)
+    end,
+    params = {
+      { name = "query", type = "string", description = "Capability or tool name to find." },
+      { name = "limit", type = "integer", required = false, description = "Maximum matches, 1 to 20; default 5." }
+    }
+  }),
   Tool:new({
     name = "tool_catalog",
     build = function(_, agent, facade)

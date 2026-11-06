@@ -20,10 +20,12 @@ local process_tools = require "plugins.assistant.tool.process"
 local agent_config = require "plugins.assistant.agent_config"
 local ModelDialog = require "plugins.assistant.ui.modeldialog"
 local RequestPanel = require "plugins.assistant.ui.requestpanel"
-local BrowserSearch = require "plugins.assistant.web.browser"
 local PromptQueue = require "plugins.assistant.ui.promptqueue"
 local Ollama = require "plugins.assistant.agent.ollama"
 local HttpBackend = rawget(_G, "net") and require "plugins.assistant.backend.http" or nil
+local permission = require "plugins.assistant.permission"
+local mcp_config = require "plugins.assistant.mcp.config"
+local compaction = require "plugins.assistant.backend.compaction"
 
 local ok_linewrapping, LineWrapping = pcall(require, "plugins.linewrapping")
 if not ok_linewrapping then LineWrapping = nil end
@@ -390,6 +392,7 @@ local ACTIVE_STATUSES = {
   ["waiting for tool approval"] = true,
   ["calling tool"] = true,
   compacting = true,
+  ["generating title"] = true,
   ["running command"] = true,
   ["editing files"] = true
 }
@@ -407,6 +410,7 @@ local STATUS_LABELS = {
   ["waiting for tool approval"] = "Waiting for tool approval",
   ["calling tool"] = "Calling tool",
   compacting = "Compacting",
+  ["generating title"] = "Generating title",
   ["tool denied"] = "Tool denied",
   ready = "Ready",
   idle = "Idle",
@@ -473,6 +477,10 @@ function PromptView:new(options)
   self.agent = options and options.agent or make_agent(options and options.agent_name)
   self.backend = options and options.backend or make_backend(self.agent.backend)
   self.conversation = options and options.conversation or Conversation(self.agent)
+  permission.revoke_autopilot(self.conversation)
+  if self.agent:normalize_collaboration_mode(self.conversation.collaboration_mode) == "autopilot" then
+    self.conversation.collaboration_mode = self.agent:build_collaboration_mode("implementation")
+  end
   if self.conversation.reasoning_effort ~= nil then
     self.agent.reasoning_effort = self.conversation.reasoning_effort
   end
@@ -519,10 +527,6 @@ function PromptView:new(options)
   configure_icon_button(self.clear_button, "C")
   self.line = Line(self, 2, style.padding.x)
   self.request_panel = RequestPanel(self)
-  self.browser_requests = {}
-  BrowserSearch.register_view(self.conversation, function(message, respond)
-    self:handle_browser_search(message, respond)
-  end)
   self.queue_panel = PromptQueue(self)
 
   self.transcript = MarkdownView({
@@ -654,43 +658,8 @@ end
 local interaction_fields = {
   question = "pending_user_input_request", approval = "pending_approval_request",
   tool = "pending_tool_call_request", plan = "pending_implement_plan_request",
-  browser = "pending_browser_request", local_ui = "pending_local_ui_request"
+  local_ui = "pending_local_ui_request"
 }
-
----Pause a browser tool call for explicit human verification or origin approval.
-function PromptView:handle_browser_search(message, respond)
-  if message.event == "shutdown" then self:cancel(); return end
-  if self.closed then if respond then respond("cancel") end; return end
-  local request = self.browser_requests[message.id]
-  if message.event == "finished" then
-    self.browser_requests[message.id] = nil
-    if self.pending_browser_request == request then self.pending_browser_request = nil end
-    self:clear_interactions(message.id)
-    return
-  end
-  request = request or { id = message.id }
-  self.browser_requests[message.id] = request
-  local origin = message.reason == "origin"
-  local choices = origin and {
-    { text = "Allow origin", action = "approve_origin", info = tostring(message.origin) },
-    { text = "Cancel search", action = "cancel" }
-  } or {
-    { text = "Open Browser", action = "intervene", info = message.headed and "Show the search browser."
-      or "Restart visibly with the same dedicated profile. The challenge may restart." },
-    { text = "Resume", action = "resume", info = "Check results after completing verification manually." },
-    { text = "Cancel search", action = "cancel" }
-  }
-  self:enter_interaction("browser", request, origin and "Approve browser origin" or "Browser verification", {
-    body = origin and ("Search navigation requires permission for " .. tostring(message.origin))
-      or (tostring(message.engine) .. ": " .. tostring(message.reason) .. " requires human intervention."),
-    suggest = function() return choices end,
-    validate = function(_, choice) return choice ~= nil end,
-    submit = function(_, choice)
-      self.pending_browser_request = nil
-      respond(choice and choice.action or "cancel")
-    end,
-  })
-end
 
 ---Show the next queued request without resolving anything automatically.
 function PromptView:activate_interaction()
@@ -832,10 +801,10 @@ end
 function PromptView:try_close(do_close)
   if self.closed then do_close(); return end
   self.closed = true
+  permission.revoke_autopilot(self.conversation)
+  self.autopilot_confirmation = nil
   require("plugins.assistant.mcp").detach(self.conversation)
   self.submit_generation = self.submit_generation + 1
-  BrowserSearch.cancel_conversation(self.conversation)
-  BrowserSearch.register_view(self.conversation, nil)
   self:clear_interactions()
   process_tools.close_conversation_sessions(self.conversation)
   if self.backend and self.backend.close then
@@ -877,14 +846,21 @@ function PromptView:reset_collaboration_modes(modes)
   self.mode_select:set_label("Mode")
   for _, mode in ipairs(modes) do
     local id = mode_id(mode)
-    if id and id ~= "" then
+    local semantic = self.agent:normalize_collaboration_mode(id)
+    if id and id ~= "" and semantic ~= "autopilot" then
       self.agent.collaboration_modes_by_id[id] = mode
-      self.mode_select:add_option(mode_label(mode), id)
+      self.mode_select:add_option(semantic == "implementation" and "Agent" or mode_label(mode), id)
     end
   end
+  if self.agent.backend == "http" or self.agent.backend == "anthropic"
+    or self.agent.backend == "appserver" or self.agent.backend == "acp" then
+    self.mode_select:add_option("Autopilot", "__assistant_autopilot")
+  end
+  local wanted = permission.autopilot(self.agent, self.conversation)
+    and "__assistant_autopilot" or self.conversation.collaboration_mode
   local selected = 1
   for idx = 2, #self.mode_select.list.rows do
-    if mode_matches(self.mode_select.list:get_row_data(idx), self.conversation.collaboration_mode) then
+    if mode_matches(self.mode_select.list:get_row_data(idx), wanted) then
       selected = idx - 1
       break
     end
@@ -900,6 +876,74 @@ end
 ---Set the collaboration mode.
 function PromptView:set_collaboration_mode(mode)
   if not mode or mode == "" then return end
+  self.autopilot_confirmation = nil
+  self:clear_interactions("autopilot-consent")
+  if self.pending_local_ui_request and self.pending_local_ui_request.id == "autopilot-consent" then
+    self.pending_local_ui_request = nil
+  end
+  if mode == "__assistant_autopilot" or self.agent:normalize_collaboration_mode(mode) == "autopilot" then
+    self:reset_collaboration_modes(self.agent:get_collaboration_modes())
+    if self:has_active_prompt_turn() then
+      core.warn("Assistant: finish or cancel the current turn before enabling Autopilot")
+      return
+    end
+    local servers, errors = {}, {}
+    if (self.agent.backend == "http" or self.agent.backend == "anthropic")
+      and ((config.plugins.assistant or {}).mcp or {}).enabled ~= false then
+      servers, errors = mcp_config.load(self.conversation.project_dir)
+    end
+    if #errors > 0 then
+      core.warn("Assistant: fix MCP configuration errors before enabling Autopilot")
+      return
+    end
+    local snapshot, lines = {}, {}
+    if self.agent.backend == "http" or self.agent.backend == "anthropic" then
+      for id, definition in pairs(servers) do
+        if definition.spec.enabled ~= false then
+          snapshot[id] = mcp_config.identity(definition.spec)
+          lines[#lines + 1] = id .. ": " .. snapshot[id]
+        end
+      end
+    end
+    table.sort(lines)
+    local request = { id = "autopilot-consent" }
+    local agent, project, generation = self.agent, self.conversation.project_dir, self.submit_generation
+    self.autopilot_confirmation = request
+    self:enter_interaction("local_ui", request, "Enable Autopilot?", {
+      body = "Preauthorize tool calls for this conversation, including commands, writes, deletions, and network access. "
+        .. "Commands and MCP servers run with your account access; this is not a sandbox. File-tool path checks and native provider restrictions remain. "
+        .. "Questions, authentication, and mandatory human checkpoints still require you. Close or change mode to revoke. Cancel stops only the current turn."
+        .. (#lines > 0 and "\n\nAlso trust these exact MCP configurations:\n" .. table.concat(lines, "\n") or ""),
+      suggest = function() return {
+        { text = "Keep approvals", value = "deny" }, { text = "Enable Autopilot", value = "enable" }
+      } end,
+      validate = function(_, choice) return choice ~= nil end,
+      cancel = function() self.autopilot_confirmation = nil end,
+      submit = function(_, choice)
+        if self.closed or self.autopilot_confirmation ~= request then return end
+        self.autopilot_confirmation = nil
+        self.pending_local_ui_request = nil
+        if choice and choice.value == "enable" and self.agent == agent
+          and self.conversation.project_dir == project and self.submit_generation == generation then
+          local implementation = "implementation"
+          for id in pairs(self.agent.collaboration_modes_by_id or {}) do
+            if self.agent:normalize_collaboration_mode(id) == "implementation" then implementation = id; break end
+          end
+          self.conversation.collaboration_mode = implementation
+          permission.grant_autopilot(self.conversation, self.agent, snapshot)
+        end
+        self:reset_collaboration_modes(self.agent:get_collaboration_modes())
+        self.conversation:touch()
+        self.conversation:save()
+        self:refresh()
+      end
+    })
+    return
+  end
+  if permission.autopilot(self.agent, self.conversation) and self:has_active_prompt_turn() then
+    self:cancel()
+  end
+  permission.revoke_autopilot(self.conversation)
   self.conversation.collaboration_mode = mode
   local old_on_change = self.mode_select.on_change
   self.mode_select.on_change = function() end
@@ -1596,37 +1640,8 @@ function PromptView:dispatch_prompt_turn(text)
 
   ---Handle should auto compact.
   local function should_auto_compact()
-    local conf = config.plugins.assistant or {}
-    if conf.auto_compact == false then return false end
-    if not (self.agent
-      and self.agent:has_capability("local_compact")
-      and self.backend
-      and self.backend.local_compact)
-    then
-      return false
-    end
-    local usage = self.conversation and self.conversation.usage or nil
-    local total = tonumber(usage and usage.total_tokens)
-    if not total then return false end
-    local function positive(value)
-      local number = tonumber(value)
-      return number and number > 0 and number or nil
-    end
-    local context = positive(usage and usage.context)
-      or positive(usage and usage.model_context_window)
-      or positive(self.conversation.options and self.conversation.options.context)
-      or positive(self.agent.model_metadata and self.agent.model_metadata.context_window)
-    local threshold = tonumber(conf.auto_compact_threshold) or 0.85
-    if context then
-      if total / context < threshold then return false end
-    else
-      local min_input = tonumber(conf.auto_compact_min_input_tokens) or 0
-      local max_input = tonumber(conf.auto_compact_max_input_tokens) or 200000
-      if max_input <= 0 or total < max_input or total < min_input then return false end
-    end
-    local min_new = tonumber(conf.auto_compact_min_new_messages) or 4
-    local compacted_at = tonumber(self.conversation.local_compaction and self.conversation.local_compaction.message_count) or 0
-    return #self.conversation.messages - compacted_at >= min_new
+    return self.backend and self.backend.local_compact
+      and compaction.should_auto(self.agent, self.conversation)
   end
 
   ---Handle ensure pending assistant.
@@ -1738,6 +1753,12 @@ function PromptView:dispatch_prompt_turn(text)
     if ok and meta and meta.event == "tool_batch_complete" then
       finalize_pending_assistant()
       self:deliver_queued_prompts()
+      return
+    end
+    if ok and meta and meta.event == "context_compaction" then
+      finalize_pending_assistant()
+      if meta.status == "completed" then self:deliver_queued_prompts() end
+      self:refresh()
       return
     end
     if ok and meta and meta.event == "user_input_request" and meta.request then
@@ -1925,21 +1946,31 @@ function PromptView:dispatch_prompt_turn(text)
     if generation ~= self.submit_generation then return end
     self.backend:send(self.agent, self.conversation, handle_response)
   end
-  if should_auto_compact() then
-    self.conversation._assistant_compaction_trigger = "auto"
-    self.backend:local_compact(self.agent, self.conversation, function(ok, err)
-      if generation ~= self.submit_generation then return end
-      self.conversation._assistant_compaction_trigger = nil
-      if not ok then
-        core.error("Assistant: automatic compaction failed: %s", err or "unknown error")
-      end
+  local queue_revision_before_title = self.prompt_queue_revision
+  local function start_turn()
+    if self.closed or generation ~= self.submit_generation then return end
+    if self.prompt_queue_revision ~= queue_revision_before_title then self:deliver_queued_prompts() end
+    if should_auto_compact() then
+      self.conversation._assistant_compaction_trigger = "auto"
+      self.backend:local_compact(self.agent, self.conversation, function(ok, err)
+        if generation ~= self.submit_generation then return end
+        self.conversation._assistant_compaction_trigger = nil
+        if not ok then
+          handle_response(false, "Automatic compaction failed: " .. tostring(err or "unknown error"))
+          return
+        end
+        self:deliver_queued_prompts()
+        self:refresh()
+        send_after_optional_compaction()
+      end)
       self:refresh()
-      send_after_optional_compaction()
-    end)
-    self:refresh()
-    return
+      return
+    end
+    send_after_optional_compaction()
   end
-  send_after_optional_compaction()
+  if not self:ensure_conversation_title({ before_turn = true, on_done = start_turn }) then
+    start_turn()
+  end
 end
 
 ---Handle implement plan request.
@@ -2063,16 +2094,18 @@ function PromptView:handle_implement_plan_request(request)
   })
 end
 
----Generate a missing title once the conversation is idle, including resumed turns.
+---Name the initial prompt before starting work; idle retries also cover restored sessions.
+---@param options table|nil before_turn allows the submitted turn, on_done resumes it.
 ---@return boolean requested
-function PromptView:ensure_conversation_title()
+function PromptView:ensure_conversation_title(options)
+  options = options or {}
   local conf = config.plugins.assistant or {}
   if self.closed or conf.generate_conversation_titles == false or self.title_request_pending
     or not (self.conversation and self.conversation.title == "Assistant Session")
     or (self.title_retry_at and system.get_time() < self.title_retry_at)
     or not (self.backend and self.backend.generate_conversation_title)
     or self.backend.generate_conversation_title == Backend.generate_conversation_title
-    or self:has_active_prompt_turn() then return false end
+    or (self:has_active_prompt_turn() and not (options.before_turn and not self.backend.active)) then return false end
   local prompt
   for _, message in ipairs(self.conversation.messages or {}) do
     local meta = message.meta or {}
@@ -2086,10 +2119,18 @@ function PromptView:ensure_conversation_title()
   local conversation = self.conversation
   local request = {}
   self.title_request_pending = request
+  if options.before_turn then
+    conversation:set_status("generating title", { autosave = false })
+    self:refresh_controls()
+  end
   self.backend:generate_conversation_title(self.agent, conversation, prompt, function(ok, err, title)
     if self.title_request_pending ~= request then return end
     self.title_request_pending = nil
-    if self.closed or self.conversation ~= conversation or conversation.title ~= "Assistant Session" then return end
+    if self.closed or self.conversation ~= conversation then return end
+    if conversation.title ~= "Assistant Session" then
+      if options.on_done then options.on_done() end
+      return
+    end
     title = type(title) == "string" and title:match("^%s*(.-)%s*$") or ""
     if not ok or title == "" or title == "Assistant Session" then
       self.title_failures = (self.title_failures or 0) + 1
@@ -2100,10 +2141,12 @@ function PromptView:ensure_conversation_title()
         core.warn("Assistant: could not generate conversation title: %s; retrying in %ds",
           err or "unknown error", delay)
       end
+      if options.on_done then options.on_done() end
       return
     end
     self.title_retry_at, self.title_failures = nil, nil
     self:rename_conversation(title)
+    if options.on_done then options.on_done() end
   end)
   return true
 end
@@ -2393,10 +2436,8 @@ end
 
 ---Cancel the active operation.
 function PromptView:cancel()
+  self.autopilot_confirmation = nil
   self.queue_steering = nil
-  BrowserSearch.cancel_conversation(self.conversation)
-  self.pending_browser_request = nil
-  self.browser_requests = {}
   self.prompt_queue_paused = #self.prompt_queue > 0
   self.submit_generation = (self.submit_generation or 0) + 1
   self:clear_interactions()
@@ -2410,6 +2451,7 @@ function PromptView:cancel()
   self.pending_approval_request = nil
   self.pending_tool_call_request = nil
   self.pending_implement_plan_request = nil
+  self.pending_local_ui_request = nil
   if self.conversation and self.conversation.drop_unresolved_tool_calls then
     self.conversation:drop_unresolved_tool_calls({ autosave = false })
   end

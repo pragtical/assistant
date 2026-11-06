@@ -41,6 +41,14 @@ function ServerDialog:new(project, entry, on_saved)
     self.perform_update_size_position = true
     self:schedule_update()
   end
+  self.exposure_label = Label(self.panel, "Tool Exposure")
+  self.exposure = SelectBox(self.panel, "Tool Exposure")
+  self.exposure:add_option("Direct", "direct")
+  self.exposure:add_option("Deferred (default, tool search)", "deferred")
+  local exposure = spec.exposure or settings.defaults.exposure
+  self.exposure:set_selected(exposure == "deferred" and 2 or 1)
+  self.description_label = Label(self.panel, "Server Description (optional)")
+  self.description = TextBox(self.panel, spec.description or "")
   self.command = field("Executable", spec.command)
   self.args = ItemsList(self.panel)
   for _, argument in ipairs(spec.args or {}) do self.args:add_item(argument) end
@@ -64,7 +72,7 @@ function ServerDialog:new(project, entry, on_saved)
   self.save = Button(self.panel, "Save")
   self.save:set_icon(">")
   self.save.on_click = function() self:submit() end
-  self.focus_controls = { self.id, self.scope, self.transport, self.command, self.args.list,
+  self.focus_controls = { self.id, self.scope, self.transport, self.exposure, self.description, self.command, self.args.list,
     self.args.add, self.args.remove, self.cwd, self.url, self.bindings, self.save }
   for _, control in ipairs({ self.timeout, self.max_timeout, self.connection_timeout }) do
     for _, child in ipairs({ control.textbox, control.decrease_button, control.increase_button }) do
@@ -107,6 +115,8 @@ function ServerDialog:submit()
   local ok, bindings = pcall(json.decode, self.bindings:get_text())
   if not ok or type(bindings) ~= "table" then self.error:set_label("Invalid binding object"); return false end
   local spec = { transport = kind, enabled = not self.entry or self.entry.spec.enabled ~= false }
+  spec.exposure = self.exposure:get_selected_data()
+  if self.description:get_text() ~= "" then spec.description = self.description:get_text() end
   spec.timeout, spec.max_timeout = self.timeout:get_value(), self.max_timeout:get_value()
   spec.connection_timeout = self.connection_timeout:get_value()
   spec.reset_timeout_on_progress = self.reset_timeout_on_progress:is_checked()
@@ -133,6 +143,8 @@ function ServerDialog:update_size_position()
   place(self.controls[1][1]); place(self.id)
   place(self.scope_label); place(self.scope)
   place(self.transport_label); place(self.transport)
+  place(self.exposure_label); place(self.exposure)
+  place(self.description_label); place(self.description)
   local local_process = self.transport:get_selected_data() == "stdio"
   self.bindings_label:set_label(local_process
     and "Environment Bindings (JSON name to variable name)"
@@ -164,6 +176,7 @@ function ServerDialog:on_close()
     local control = pair[2].textbox or pair[2]
     if control.textview then control.textview.doc:on_close() end
   end
+  self.description.textview.doc:on_close()
   self:destroy()
 end
 
@@ -178,7 +191,8 @@ end, {
 })
 command.add(function()
   local view = core.active_view
-  return view and view.mcpdialog and (view == view.mcpdialog.scope or view == view.mcpdialog.transport or view == view.mcpdialog.args.list), view
+  return view and view.mcpdialog and (view == view.mcpdialog.scope or view == view.mcpdialog.transport
+    or view == view.mcpdialog.exposure or view == view.mcpdialog.args.list), view
 end, {
   ["assistant-mcp-dialog:option-up"] = function(select)
     local count = select.list and #select.list.rows - 1 or #select.rows

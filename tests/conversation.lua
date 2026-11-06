@@ -110,6 +110,20 @@ test.describe("assistant conversation", function()
     if not ok then error(err) end
   end)
 
+  test.it("restores sessions larger than 16 MB without truncation", function()
+    local conversation = Conversation(Ollama(), root)
+    local text = string.rep("x", 17 * 1024 * 1024) .. "END_OF_LARGE_SESSION"
+    conversation:add("assistant", text, { autosave = false })
+    test.equal(conversation:save(), true)
+    test.ok(system.get_file_info(Conversation.session_path(root, conversation.id)).size > 16 * 1024 * 1024)
+    local loaded = Conversation.load(conversation.id, root)
+    test.not_nil(loaded)
+    test.equal(loaded.messages[#loaded.messages].message, text)
+    -- Index rebuilds must also be able to read the full session.
+    storage.clear("assistant", Conversation.CONVERSATIONS_INDEX, root .. PATHSEP .. ".pragtical")
+    test.equal(Conversation.list(root)[1].id, conversation.id)
+  end)
+
   test.it("updates memory content without changing its id", function()
     local item = Conversation.add_memory(root, "Old Rule", "Prefer old patches.")
     test.equal(system.get_file_info(Conversation.memory_path(root, item.id)) ~= nil, true)

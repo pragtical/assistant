@@ -154,6 +154,7 @@ function Client:connect(cancelled)
     result, err = legacy.connect(self, cancelled)
     if not result then return nil, err end
   end
+  self.server_instructions = type(result.instructions) == "string" and result.instructions or nil
   self.ready = true
   return true
 end

@@ -297,29 +297,6 @@ local function compact_json(value)
   return ok and encoded or tostring(value)
 end
 
-local function tool_loop_key(call)
-  local name = call and call.name
-  if name ~= "read" and name ~= "search" and name ~= "list" and name ~= "file_info" then
-    return nil
-  end
-  local args = call.arguments
-  if type(args) == "string" then
-    local ok, decoded = pcall(json.decode, args)
-    args = ok and decoded or args
-  end
-  if type(args) ~= "table" then
-    return name .. ":" .. tostring(args or "")
-  end
-  return table.concat({
-    name,
-    tostring(args.path or ""),
-    tostring(args.directory or ""),
-    tostring(args.text or ""),
-    tostring(args.pattern or ""),
-    tostring(args.query or "")
-  }, ":")
-end
-
 local function request_audit_summary(entries)
   local lines = {
     "# Request And Agent Behavior Analysis",
@@ -337,7 +314,6 @@ local function request_audit_summary(entries)
   table.insert(lines, "")
 
   local previous_tool_results = {}
-  local previous_duplicates = 0
   for index, audit in ipairs(audits) do
     local totals = audit.totals or {}
     table.insert(lines, string.format(
@@ -369,14 +345,6 @@ local function request_audit_summary(entries)
       "- tool_results_in_request: %s",
       tostring(totals.tool_results or 0)
     ))
-    table.insert(lines, string.format(
-      "- duplicate_tool_notices: %s",
-      tostring(totals.duplicate_tool_notices or 0)
-    ))
-    table.insert(lines, string.format(
-      "- loop_warnings: %s",
-      tostring(totals.loop_warnings or 0)
-    ))
     if audit.local_compaction then
       table.insert(lines, string.format(
         "- local_compaction: first %s message(s), summary_bytes=%s",
@@ -395,15 +363,6 @@ local function request_audit_summary(entries)
         table.insert(lines, "- tool_result_counts: " .. table.concat(counts, ", "))
       end
     end
-
-    local duplicate_delta = tonumber(totals.duplicate_tool_notices or 0) - previous_duplicates
-    if duplicate_delta > 0 then
-      table.insert(lines, string.format(
-        "- observation: %d repeated tool result notice(s) are present in this request.",
-        duplicate_delta
-      ))
-    end
-    previous_duplicates = tonumber(totals.duplicate_tool_notices or 0) or previous_duplicates
 
     local current_tool_results = tonumber(totals.tool_results or 0) or 0
     if index > 1 and current_tool_results > (previous_tool_results[index - 1] or 0) then
@@ -470,33 +429,10 @@ function write_diagnostic_artifacts(view)
   write_file(OUT_DIR .. PATHSEP .. "requests-pretty.jsonl", table.concat(request_blocks, "\n\n") .. (#request_blocks > 0 and "\n" or ""))
 
   local tool_lines = {}
-  local diagnostics = {}
-  local inspect_counts = {}
-  local since_mutation = {}
   for _, call in ipairs(tool_calls) do
     table.insert(tool_lines, jsonutil.encode(call, { prettify = true }))
-    if call.name == "write" or call.name == "edit" or call.name == "apply_patch" then
-      since_mutation = {}
-    else
-      local key = tool_loop_key(call)
-      if key then
-        inspect_counts[key] = (inspect_counts[key] or 0) + 1
-        since_mutation[key] = (since_mutation[key] or 0) + 1
-        if since_mutation[key] == 3 then
-          table.insert(diagnostics, string.format(
-            "Repeated inspection without intervening mutation: %s (%d total)",
-            key,
-            inspect_counts[key]
-          ))
-        end
-      end
-    end
   end
   write_file(OUT_DIR .. PATHSEP .. "tool-calls.jsonl", table.concat(tool_lines, "\n") .. (#tool_lines > 0 and "\n" or ""))
-  if #diagnostics == 0 then
-    table.insert(diagnostics, "No repeated inspection loop detected.")
-  end
-  write_file(OUT_DIR .. PATHSEP .. "loop-diagnostics.txt", table.concat(diagnostics, "\n") .. "\n")
   write_file(OUT_DIR .. PATHSEP .. "request-analysis.md", request_audit_summary(entries))
 end
 
