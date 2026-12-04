@@ -405,52 +405,77 @@ local function find_edit_match(content, old_text)
   }
 end
 
-local function unified_diff(path, old_text, new_text)
+local function unified_diff(path, old_text, new_text, matches)
   if old_text == new_text then return "" end
-  local old_lines = context.split_lines(normalize_to_lf(old_text))
-  local new_lines = context.split_lines(normalize_to_lf(new_text))
-  local prefix = 1
-  while prefix <= #old_lines and prefix <= #new_lines and old_lines[prefix] == new_lines[prefix] do
-    prefix = prefix + 1
-    if prefix % 200 == 0 then context.yield_ui() end
+  local old_lines = context.split_lines(old_text)
+  local new_lines = context.split_lines(new_text)
+  local function newlines(text, first, last)
+    local count, position = 0, first
+    while true do
+      position = text:find("\n", position, true)
+      if not position or position > last then return count end
+      count, position = count + 1, position + 1
+      if count % 200 == 0 then context.yield_ui() end
+    end
   end
-  local old_suffix = #old_lines
-  local new_suffix = #new_lines
-  local suffix_steps = 0
-  while old_suffix >= prefix and new_suffix >= prefix and old_lines[old_suffix] == new_lines[new_suffix] do
-    old_suffix = old_suffix - 1
-    new_suffix = new_suffix - 1
-    suffix_steps = suffix_steps + 1
-    if suffix_steps % 200 == 0 then context.yield_ui() end
+  -- Exact replacement offsets give stable anchors without comparing the whole
+  -- unchanged middle of a file or allocating a quadratic line-diff matrix.
+  local ranges, old_line, new_line, position = {}, 1, 1, 1
+  for _, match in ipairs(matches) do
+    local gap = newlines(old_text, position, match.index - 1)
+    old_line, new_line = old_line + gap, new_line + gap
+    local old_end = old_line + newlines(old_text, match.index, match.index + match.length - 1)
+    local new_end = new_line + newlines(match.new_text, 1, #match.new_text)
+    local first_old, first_new = old_line, new_line
+    while first_old <= old_end and first_new <= new_end
+      and old_lines[first_old] == new_lines[first_new] do
+      first_old, first_new = first_old + 1, first_new + 1
+    end
+    local last_old, last_new = old_end, new_end
+    while last_old >= first_old and last_new >= first_new
+      and old_lines[last_old] == new_lines[last_new] do
+      last_old, last_new = last_old - 1, last_new - 1
+    end
+    if first_old <= last_old or first_new <= last_new then
+      local range = {
+        old_start = math.max(1, first_old - 3),
+        new_start = math.max(1, first_new - 3),
+        old_end = math.min(#old_lines, last_old + 3),
+        new_end = math.min(#new_lines, last_new + 3)
+      }
+      local previous = ranges[#ranges]
+      if previous and range.old_start <= previous.old_end + 1 then
+        previous.old_end = math.max(previous.old_end, range.old_end)
+        previous.new_end = math.max(previous.new_end, range.new_end)
+      else ranges[#ranges + 1] = range end
+    end
+    old_line, new_line, position = old_end, new_end, match.index + match.length
   end
-  local context_before = math.max(1, prefix - 3)
-  local context_after_old = math.min(#old_lines, old_suffix + 3)
-  local context_after_new = math.min(#new_lines, new_suffix + 3)
-  local old_count = math.max(0, context_after_old - context_before + 1)
-  local new_count = math.max(0, context_after_new - context_before + 1)
-  local out = {
-    "--- " .. path,
-    "+++ " .. path,
-    string.format("@@ -%d,%d +%d,%d @@", context_before, old_count, context_before, new_count)
-  }
-  local before_end = math.min(prefix - 1, context_after_old, context_after_new)
-  for index = context_before, before_end do
-    table.insert(out, " " .. (old_lines[index] or ""))
-    if index % 200 == 0 then context.yield_ui() end
+  local out = { "--- " .. path, "+++ " .. path }
+  local function emit(prefix, lines, first, last)
+    for index = first, last do
+      out[#out + 1] = prefix .. lines[index]
+      if index % 200 == 0 then context.yield_ui() end
+    end
   end
-  for index = prefix, old_suffix do
-    table.insert(out, "-" .. (old_lines[index] or ""))
-    if index % 200 == 0 then context.yield_ui() end
-  end
-  for index = prefix, new_suffix do
-    table.insert(out, "+" .. (new_lines[index] or ""))
-    if index % 200 == 0 then context.yield_ui() end
-  end
-  local after_start = math.max(old_suffix + 1, new_suffix + 1, prefix)
-  local after_end = math.min(context_after_old, context_after_new)
-  for index = after_start, after_end do
-    table.insert(out, " " .. (old_lines[index] or new_lines[index] or ""))
-    if index % 200 == 0 then context.yield_ui() end
+  for _, range in ipairs(ranges) do
+    local first_old, first_new = range.old_start, range.new_start
+    local last_old, last_new = range.old_end, range.new_end
+    while first_old <= last_old and first_new <= last_new
+      and old_lines[first_old] == new_lines[first_new] do
+      first_old, first_new = first_old + 1, first_new + 1
+    end
+    while last_old >= first_old and last_new >= first_new
+      and old_lines[last_old] == new_lines[last_new] do
+      last_old, last_new = last_old - 1, last_new - 1
+    end
+    out[#out + 1] = string.format("@@ -%d,%d +%d,%d @@",
+      range.old_start, range.old_end - range.old_start + 1,
+      range.new_start, range.new_end - range.new_start + 1)
+    emit(" ", old_lines, range.old_start, first_old - 1)
+    emit("-", old_lines, first_old, last_old)
+    emit("+", new_lines, first_new, last_new)
+    emit(" ", old_lines, last_old + 1, range.old_end)
   end
   return table.concat(out, "\n")
 end
@@ -1133,7 +1158,7 @@ function filetools.edit(path, edits, oldText, newText)
   end
   local final = bom .. restore_line_endings(new_content, ending)
   context.yield_ui()
-  local diff = unified_diff(context.project_relative(absolute), raw, final)
+  local diff = unified_diff(context.project_relative(absolute), base_content, new_content, matches)
   if not context.confirm("edit", absolute, diff) then
     return false, "user denied file edit"
   end

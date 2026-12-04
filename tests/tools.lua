@@ -472,6 +472,71 @@ test.describe("assistant tools", function()
     test.equal(read_fixture(root .. PATHSEP .. "sample.txt"), "ALPHA\nBETA\n")
   end)
 
+  test.it("returns separate bounded hunks for distant edits", function()
+    local lines = {}
+    for index = 1, 2000 do lines[index] = "line " .. index end
+    local original = table.concat(lines, "\n") .. "\n"
+    write(root .. PATHSEP .. "distant.txt", original)
+    local approved_diff
+    tools.set_confirm_write(function(_, _, diff) approved_diff = diff; return true end)
+    local ok, result = tools.edit("distant.txt", {
+      { oldText = "line 1900\n", newText = "replacement 1900\n" },
+      { oldText = "line 10\n", newText = "replacement 10\ninserted line\n" }
+    })
+    test.equal(ok, true)
+    test.ok(#result < 1000)
+    test.equal(result:find("line 1000", 1, true), nil)
+    test.ok(result:find("@@ -7,7 +7,8 @@", 1, true))
+    test.ok(result:find("@@ -1897,7 +1898,7 @@", 1, true))
+    test.ok(result:find(approved_diff, 1, true))
+    local edited = read_fixture(root .. PATHSEP .. "distant.txt")
+    write(root .. PATHSEP .. "distant.txt", original)
+    test.equal(tools.apply_patch(approved_diff), true)
+    test.equal(read_fixture(root .. PATHSEP .. "distant.txt"), edited)
+  end)
+
+  test.it("merges nearby diff hunks with correct insertion and deletion context", function()
+    for _, replacement in ipairs({ "", "inserted\nextra\n", "changed" }) do
+      local original = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n"
+      write(root .. PATHSEP .. "nearby.txt", original)
+      local diff
+      tools.set_confirm_write(function(_, _, text) diff = text; return true end)
+      local ok = tools.edit("nearby.txt", {
+        { oldText = "two\n", newText = replacement },
+        { oldText = "seven", newText = "SEVEN" }
+      })
+      test.equal(ok, true)
+      local _, hunks = diff:gsub("@@ %-", "")
+      test.equal(hunks, 1)
+      local edited = read_fixture(root .. PATHSEP .. "nearby.txt")
+      write(root .. PATHSEP .. "nearby.txt", original)
+      test.equal(tools.apply_patch(diff), true)
+      test.equal(read_fixture(root .. PATHSEP .. "nearby.txt"), edited)
+    end
+  end)
+
+  test.it("keeps edit diffs correct at file boundaries and within one line", function()
+    for _, case in ipairs({
+      { text = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\n", edits = {
+        { oldText = "one\n", newText = "" },
+        { oldText = "nine\n", newText = "NINE\nextra\n" }
+      } },
+      { text = "one - two\n", edits = {
+        { oldText = "one", newText = "ONE" }, { oldText = "two", newText = "TWO" }
+      } }
+    }) do
+      local original = case.text
+      write(root .. PATHSEP .. "boundary.txt", original)
+      local diff
+      tools.set_confirm_write(function(_, _, text) diff = text; return true end)
+      test.equal(tools.edit("boundary.txt", case.edits), true)
+      local edited = read_fixture(root .. PATHSEP .. "boundary.txt")
+      write(root .. PATHSEP .. "boundary.txt", original)
+      test.equal(tools.apply_patch(diff), true)
+      test.equal(read_fixture(root .. PATHSEP .. "boundary.txt"), edited)
+    end
+  end)
+
   test.it("rejects ambiguous edit replacements", function()
     write(root .. PATHSEP .. "dupes.txt", "same\nsame\n")
     tools.set_confirm_write(function() return true end)
