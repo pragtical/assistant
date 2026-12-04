@@ -62,6 +62,8 @@ function compaction.is_size_error(result, info)
   if type(err) ~= "string" then return false end
   err = err:lower()
   return err:find("maximum context length", 1, true) ~= nil
+    or err:find("exceeded max context length", 1, true) ~= nil
+    or err:find("prompt too long", 1, true) ~= nil
     or err:find("prompt is too large", 1, true) ~= nil
     or err:find("exceeds the context window", 1, true) ~= nil
 end

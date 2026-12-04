@@ -151,6 +151,41 @@ test.describe("oversized checkpoint recovery", function()
       test.equal(#sources, 4)
     end)
 
+    test.it(provider.name .. " recovers Ollama prompt-too-long errors", function()
+      local agent, backend, value, sources = setup()
+      local checkpoint = { summary = "Previous checkpoint", message_count = 0 }
+      value.local_compaction = checkpoint
+      local count = #value.messages
+      local original = value.messages[count].message
+      local ok_value
+      http.post = function(_, _, _, request)
+        test.equal(value.local_compaction, checkpoint)
+        if #sources == 1 then
+          request.on_done(false, nil, {
+            error = "prompt too long; exceeded max context length by 385237 tokens (ref: test-reference)"
+          }, { status = 400 })
+        else request.on_done(true, nil, result("Concise checkpoint"), { status = 200 }) end
+      end
+      backend:local_compact(agent, value, function(ok) ok_value = ok end)
+      test.equal(ok_value, true)
+      test.equal(#sources, 4)
+      test.equal(sources[2] .. sources[3], sources[1])
+      test.equal(value.local_compaction.summary, "Concise checkpoint")
+      test.equal(value.messages[count].message, original)
+    end)
+
+    test.it(provider.name .. " does not split unrelated bad requests", function()
+      local agent, backend, value, sources = setup()
+      local ok_value
+      http.post = function(_, _, _, request)
+        request.on_done(false, nil, { error = "unsupported parameter" }, { status = 400 })
+      end
+      backend:local_compact(agent, value, function(ok) ok_value = ok end)
+      test.equal(ok_value, false)
+      test.equal(#sources, 1)
+      test.equal(value.local_compaction, nil)
+    end)
+
     test.it(provider.name .. " rejects section summaries that cannot reduce the input", function()
       local agent, backend, value, sources = setup()
       local ok_value, error_value
