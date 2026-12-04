@@ -354,7 +354,6 @@ Registered assistant tools currently include:
 - Process: `exec_command`, `write_stdin`, `exec_status`, `send_eof`,
   `interrupt_exec`, `close_exec`
 - Web: `web_fetch`, `web_search`, `web_find`
-- Git: `git_status`, `git_diff`
 - Interaction: `conversation_history`, `tool_catalog`, `time`, `update_plan`,
   `request_user_input`, `tool_search`
 

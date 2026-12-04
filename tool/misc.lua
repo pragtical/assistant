@@ -62,10 +62,6 @@ function misctools.tool_catalog(category, selected_names, tools)
       { "interrupt_exec", "interrupt_exec(session_id, yield_time_ms?, max_output_tokens?) - interrupt an ongoing exec session" },
       { "close_exec", "close_exec(session_id, force?, yield_time_ms?, max_output_tokens?) - terminate an ongoing exec session" }
     },
-    git = {
-      { "git_status", "git_status(directory) - show git status" },
-      { "git_diff", "git_diff(directory, pathspec?) - show git diff" }
-    },
     memory = {
       { "search_memory", "search_memory(query?) - search or list project-local assistant memories" },
       { "remember", "remember(id?, title?, value?) - create/update a durable memory, or retrieve full content when only id is provided" },
@@ -85,10 +81,10 @@ function misctools.tool_catalog(category, selected_names, tools)
     if name:match("^mcp_") then groups.mcp[#groups.mcp + 1] = { name, name .. " - approved MCP integration" } end
   end
   table.sort(groups.mcp, function(a, b) return a[1] < b[1] end)
-  local order = { "web", "files", "edit", "shell", "git", "memory", "interaction", "mcp" }
+  local order = { "web", "files", "edit", "shell", "memory", "interaction", "mcp" }
   if not rawget(_G, "net") or (config.plugins.assistant or {}).web_search_tools ~= true then
     groups.web = nil
-    order = { "files", "edit", "shell", "git", "memory", "interaction", "mcp" }
+    order = { "files", "edit", "shell", "memory", "interaction", "mcp" }
   end
   local lines = {
     "Available assistant tools are grouped below."
@@ -205,7 +201,7 @@ misctools.tools = {
     description = "List available assistant tool groups and tool names when a needed tool schema is not currently visible.",
     read_only = true,
     params = {
-      { name = "category", description = "Optional category: web, files, edit, shell, git, memory, interaction, mcp.", type = "string", required = false }
+      { name = "category", description = "Optional category: web, files, edit, shell, memory, interaction, mcp.", type = "string", required = false }
     }
   }),
   Tool:new({

@@ -2,7 +2,6 @@ local context = require "plugins.assistant.tool_context"
 local file = require "plugins.assistant.tool.file"
 local applypatch = require "plugins.assistant.tool.applypatch"
 local process = require "plugins.assistant.tool.process"
-local git = require "plugins.assistant.tool.git"
 local misc = require "plugins.assistant.tool.misc"
 local memory = require "plugins.assistant.tool.memory"
 local history = require "plugins.assistant.tool.history"
@@ -22,7 +21,6 @@ local modules = {
   file,
   applypatch,
   process,
-  git,
   memory,
   history
 }
@@ -72,9 +70,6 @@ tools.close_exec = process.close_exec
 tools.web_fetch = web and web.web_fetch or nil
 tools.web_search = web and web.web_search or nil
 tools.web_find = web and web.web_find or nil
-
-tools.git_status = git.git_status
-tools.git_diff = git.git_diff
 
 tools.search_memory = memory.search_memory
 tools.remember = memory.remember

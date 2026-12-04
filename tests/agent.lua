@@ -1173,7 +1173,7 @@ test.describe("assistant agent", function()
         { type = "thinking", thinking = "private", signature = "sig" },
         { type = "text", text = "checking" },
         { type = "tool_use", id = "call_1", name = "list", input = { directory = "." } },
-        { type = "tool_use", id = "call_2", name = "git_status", input = { directory = "." } }
+        { type = "tool_use", id = "call_2", name = "read", input = { path = "main.lua" } }
       }
     })
 
@@ -1201,7 +1201,7 @@ test.describe("assistant agent", function()
           content = {
             { type = "text", text = "checking" },
             { type = "tool_use", id = "call_1", name = "list", input = {} },
-            { type = "tool_use", id = "call_2", name = "git_status", input = {} }
+            { type = "tool_use", id = "call_2", name = "read", input = {} }
           }
         }
       },
@@ -1220,8 +1220,8 @@ test.describe("assistant agent", function()
       },
       autosave = false
     })
-    conversation:add("tool_call", "git_status", { autosave = false })
-    conversation:add("tool_result", "git result", {
+    conversation:add("tool_call", "read", { autosave = false })
+    conversation:add("tool_result", "read result", {
       meta = {
         provider_messages = {
           {
@@ -1743,9 +1743,6 @@ test.describe("assistant agent", function()
     test.equal(list_required.recursive, nil)
     test.equal(list_required.max_results, nil)
     test.equal(list_required.pattern, nil)
-
-    test.same(generated.git_diff.required, { "directory" })
-    test.equal(required_for("git_diff").pathspec, nil)
 
     test.same(generated.edit.required, { "path", "edits" })
     test.equal(required_for("edit").oldText, nil)

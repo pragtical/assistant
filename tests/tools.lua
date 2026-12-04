@@ -1365,6 +1365,20 @@ Here is the patch:
     test.equal(result:find("web_search", 1, true), nil)
   end)
 
+  test.it("uses the shell instead of dedicated version-control tools", function()
+    local agent = tools.register_agent_tools(Ollama())
+    test.not_nil(agent.tools.exec_command)
+    for name in pairs(agent.tools) do
+      test.equal(name:match("^git_"), nil)
+    end
+    local ok, result = tools.tool_catalog("shell")
+    test.equal(ok, true)
+    test.ok(result:find("exec_command", 1, true))
+    ok, result = tools.tool_catalog("git")
+    test.equal(ok, false)
+    test.equal(result, "unknown tool category: git")
+  end)
+
   test.it("omits web tools when net is disabled", function()
     config.plugins.assistant.web_search_tools = true
     local old_net = rawget(_G, "net")
