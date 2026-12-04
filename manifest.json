@@ -5,7 +5,7 @@
       "name": "Assistant",
       "description": "AI-assisted coding with provider adapters, project context, guarded tools, and editor-native chat UI.",
       "version": "0.2.0",
-      "mod_version": "3.14.0",
+      "mod_version": "3.15.0",
       "tags": [
         "ai",
         "assistant",

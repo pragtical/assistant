@@ -1,4 +1,4 @@
--- mod-version: 3.14
+-- mod-version: 3.15
 local core = require "core"
 local common = require "core.common"
 local command = require "core.command"

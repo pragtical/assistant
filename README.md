@@ -5,9 +5,8 @@
 Pragtical Assistant brings AI-assisted coding conversations into the editor,
 with project context, guarded tools, and local conversation history.
 
-Requires Pragtical 3.14.0 or newer with its bundled Widget library.
-This development checkout also requires the project-aware `core.storage` from
-the upcoming 3.15.0 release; install that updated core module when using 3.14.
+Requires Pragtical 3.15.0 or newer with its bundled Widget library and
+project-aware `core.storage`.
 
 ## Features
 

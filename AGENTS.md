@@ -52,13 +52,11 @@ different adapter families.
 
 ## Pragtical Integration
 
-The minimum supported editor is Pragtical 3.14.0 with its bundled Widget
-library in the manifest for now. This development checkout directly requires
-the upcoming project-aware `core.storage` API; the user will install that module
-locally until Pragtical 3.15.0 is released. Do not add feature checks or fallback
-persistence. Bump the manifest minimum only when explicitly requested.
-Use native floating views and the global menu without pre-3.14
-fallbacks. `core.request_update` was added after that release: keep it optional
+The minimum supported editor is Pragtical 3.15.0 with its bundled Widget
+library and project-aware `core.storage` API. Do not add feature checks or
+fallback persistence. Bump the manifest minimum only when explicitly requested.
+Use native floating views and the global menu without older-editor
+fallbacks. Keep `core.request_update` optional
 and use existing redraw behavior when it is unavailable. Do not make later
 editor APIs mandatory without updating the minimum and verifying tagged APIs.
 
