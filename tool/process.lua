@@ -284,7 +284,7 @@ processtools.tools = {
     callback = processtools.exec_command,
     activity_label = function() return "Running command" end,
     compact_activity_markdown = process_compact_activity,
-    description = "Runs a command in a loaded project root, returning output or a session_id for ongoing interaction.",
+    description = "Runs a command in a loaded project root, returning output or a session_id for ongoing interaction. Preserve the checked command's exit status when piping output or printing logs; a successful tail/head/echo does not mean tests passed. Poll a returned session_id before claiming completion.",
     requires_approval = function(arguments)
       return context.command_requires_approval({
         command = arguments and arguments.cmd,

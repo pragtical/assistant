@@ -1266,7 +1266,7 @@ filetools.tools = {
     denied_result = file_mutation_denied_result,
     activity_label = function() return "Editing files" end,
     compact_activity_markdown = compact_edit_activity,
-    description = "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
+    description = "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes. After an overlap or ambiguity error, revise the conflicting blocks using unique, disjoint context; do not retry the unchanged batch. Group independent replacements for the same verified documentation update in one call.",
     params = {
       { name = "path", description = "Path to the file to edit (relative or absolute)", type = "string" },
       {
