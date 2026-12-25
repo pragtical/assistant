@@ -211,7 +211,8 @@ local function add_tool_result(agent, conversation, call, result, status)
       status = status,
       provider_message = provider_messages[1],
       provider_messages = provider_messages
-    }
+    },
+    autosave = false
   })
 end
 
@@ -1079,11 +1080,6 @@ function AnthropicBackend:send(agent, conversation, callback)
   local tools_enabled = has_tool_payload(agent)
   local parse_tools = can_parse_tool_calls(agent)
 
-  ---Save the completed conversation without rewriting provider history.
-  local function save_after_done()
-    if conversation and conversation.save then conversation:save() end
-  end
-
   ---Show a one-shot reasoning activity for a non-streaming response.
   ---The streaming path emits reasoning incrementally via emit_reasoning; this
   ---mirrors it so reasoning is still shown when SSE streaming is disabled.
@@ -1132,7 +1128,6 @@ function AnthropicBackend:send(agent, conversation, callback)
       usage = final_usage
     }, finish_meta or {})
     callback(true, nil, text or "", meta)
-    save_after_done()
     if auto_implement_plan then
       callback(true, nil, nil, {
         event = "implement_plan_request",
@@ -1234,7 +1229,8 @@ function AnthropicBackend:send(agent, conversation, callback)
           meta = {
             call = call,
             provider_message = provider_message
-          }
+          },
+          autosave = false
         })
         local result = string.format(
           "malformed tool call arguments for `%s`: provider streamed invalid JSON, so the tool was not executed. This often means the response was truncated by max_tokens while generating a large tool call. Retry with smaller arguments; for existing files prefer `edit` with exact oldText/newText replacements instead of rewriting the whole file with `write`.",
@@ -1372,7 +1368,8 @@ function AnthropicBackend:send(agent, conversation, callback)
         meta = {
           call = call,
           provider_message = provider_message
-        }
+        },
+        autosave = false
       })
       add_tool_activity(agent, conversation, call, "requested")
       notify_activity_update({ force_transcript = true })
@@ -1746,7 +1743,6 @@ function AnthropicBackend:send(agent, conversation, callback)
             continue_server_turn(final_text, streamed_content_blocks(content_blocks), round)
           elseif has_streamed_tool_calls and final_is_completed_plan then
             if calls_include_tool(agent, tool_calls, "implement_plan") then
-              save_after_done()
               chunks = {}
               partial_text = ""
               request_tool_approval(tool_calls, round or 0, true)
@@ -1754,12 +1750,10 @@ function AnthropicBackend:send(agent, conversation, callback)
               finish(final_text, info, usage, { auto_implement_plan = true, provider_content = streamed_content_blocks(content_blocks) })
             end
           elseif has_streamed_tool_calls and #tool_calls > 0 then
-            save_after_done()
             chunks = {}
             partial_text = ""
             request_tool_approval(tool_calls, round or 0, true)
           elseif tool_calls and #tool_calls > 0 and not final_should_auto_implement then
-            save_after_done()
             chunks = {}
             partial_text = ""
             request_tool_approval(tool_calls, round or 0, true)
@@ -1837,7 +1831,6 @@ function AnthropicBackend:send(agent, conversation, callback)
             and contains_completed_plan(response_text)
           if tool_calls and #tool_calls > 0 and response_is_completed_plan then
             if calls_include_tool(agent, tool_calls, "implement_plan") then
-              save_after_done()
               request_tool_approval(tool_calls, round, false)
             else
               finish(response_text, info, parsed_usage, {
@@ -1845,7 +1838,6 @@ function AnthropicBackend:send(agent, conversation, callback)
               })
             end
           elseif tool_calls and #tool_calls > 0 then
-            save_after_done()
             request_tool_approval(tool_calls, round, false)
           else
             response_text = strip_text_tool_call_blocks(response_text)

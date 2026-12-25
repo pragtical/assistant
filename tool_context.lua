@@ -187,11 +187,16 @@ function context.read_file(path)
   local fp, err = io.open(path, "rb")
   if not fp then return nil, err end
   local chunks = {}
+  local total = 0
   while true do
     local chunk = fp:read(context.FILE_CHUNK_SIZE)
     if not chunk then break end
     table.insert(chunks, chunk)
-    context.yield_ui()
+    total = total + #chunk
+    if total >= 1024 * 1024 then
+      total = 0
+      context.yield_ui()
+    end
   end
   fp:close()
   context.yield_ui()
@@ -213,7 +218,7 @@ function context.write_file(path, text)
   text = tostring(text or "")
   for index = 1, #text, context.FILE_CHUNK_SIZE do
     fp:write(text:sub(index, index + context.FILE_CHUNK_SIZE - 1))
-    context.yield_ui()
+    if index % (16 * context.FILE_CHUNK_SIZE) == 0 then context.yield_ui() end
   end
   fp:close()
   context.yield_ui()
@@ -225,7 +230,7 @@ function context.hash_text(text)
   local hash = 2166136261
   for i = 1, #text do
     hash = (hash * 16777619 + text:byte(i)) % 4294967296
-    if i % 4096 == 0 then context.yield_ui() end
+    if i % 262144 == 0 then context.yield_ui() end
   end
   return string.format("%08x", hash)
 end
@@ -276,20 +281,35 @@ end
 function context.sanitize_text(text)
   text = tostring(text or "")
   if string.uclean then
-    text = text:uclean("<invalid-utf8>", true)
+    local cleaned = text:uclean("<invalid-utf8>", true)
+    if cleaned ~= text then text = cleaned end
   end
-  local out = {}
-  local i = 1
-  while i <= #text do
-    local byte = text:byte(i)
-    if (byte < 0x20 or byte == 0x7f) and byte ~= 0x09 and byte ~= 0x0a and byte ~= 0x0d then
-      table.insert(out, string.format("\\x%02X", byte))
-    else
-      table.insert(out, text:sub(i, i))
+  local len = #text
+  local index = 1
+  local first
+  while index <= len do
+    local byte = text:byte(index)
+    if (byte < 0x20 and byte ~= 0x09 and byte ~= 0x0a and byte ~= 0x0d) or byte == 0x7f then
+      first = index
+      break
     end
-    i = i + 1
-    if i % 4096 == 0 then context.yield_ui() end
+    index = index + 1
   end
+  if not first then return text end
+  local out = {}
+  local start = 1
+  index = first
+  while index <= len do
+    local byte = text:byte(index)
+    if (byte < 0x20 and byte ~= 0x09 and byte ~= 0x0a and byte ~= 0x0d) or byte == 0x7f then
+      if index > start then out[#out + 1] = text:sub(start, index - 1) end
+      out[#out + 1] = string.format("\\x%02X", byte)
+      start = index + 1
+    end
+    index = index + 1
+    if index % 65536 == 0 then context.yield_ui() end
+  end
+  if start <= len then out[#out + 1] = text:sub(start, len) end
   return table.concat(out)
 end
 

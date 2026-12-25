@@ -35,7 +35,7 @@ local function refresh_active_conversation(agent)
   end
   conversation.memories = Conversation.list_memories(conversation.project_dir)
   conversation:touch()
-  conversation:save()
+  conversation:save_delta()
 end
 
 local function list_project_memories()

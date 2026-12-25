@@ -190,6 +190,14 @@ local function restore_scroll_position(view, y)
   view.scroll.to.y = y
 end
 
+local function find_message_index(messages, target)
+  if not (target and messages) then return nil end
+  for index = #messages, 1, -1 do
+    if messages[index] == target then return index end
+  end
+  return nil
+end
+
 ---Return whether streamed output should keep following the bottom.
 function PromptView:should_follow_streaming_transcript()
   local at_bottom = view_is_at_bottom(self.transcript)
@@ -806,6 +814,20 @@ function PromptView:try_close(do_close)
   require("plugins.assistant.mcp").detach(self.conversation)
   self.submit_generation = self.submit_generation + 1
   self:clear_interactions()
+  if self.conversation and self.conversation._dirty
+    and self.conversation.save_delta
+  then
+    local save = self.conversation._has_saved_session
+    if not save then
+      for _, message in ipairs(self.conversation.messages or {}) do
+        if message.role ~= "system" and not (message.meta and message.meta.provider_only) then
+          save = true
+          break
+        end
+      end
+    end
+    if save then self.conversation:save_delta() end
+  end
   process_tools.close_conversation_sessions(self.conversation)
   if self.backend and self.backend.close then
     self.backend:close()
@@ -934,7 +956,7 @@ function PromptView:set_collaboration_mode(mode)
         end
         self:reset_collaboration_modes(self.agent:get_collaboration_modes())
         self.conversation:touch()
-        self.conversation:save()
+        self.conversation:save_delta()
         self:refresh()
       end
     })
@@ -955,7 +977,7 @@ function PromptView:set_collaboration_mode(mode)
   end
   self.mode_select.on_change = old_on_change
   self.conversation:touch()
-  self.conversation:save()
+  self.conversation:save_delta()
   self:refresh()
 end
 
@@ -1035,7 +1057,14 @@ end
 function PromptView:update_transcript(markdown)
   markdown = markdown or ""
   local previous = self.transcript_markdown_text or ""
-  if markdown == previous then return end
+  if markdown == previous then
+    self.force_transcript_set = nil
+    if self.pending_transcript_snapshot then
+      self.transcript_snapshot = self.pending_transcript_snapshot
+      self.pending_transcript_snapshot = nil
+    end
+    return
+  end
 
   local appended = false
   local force_set = self.force_transcript_set
@@ -1102,11 +1131,16 @@ function PromptView:ensure_streaming_assistant_heading()
   end
 
   local previous = self.transcript_markdown_text or ""
+  local prefix = self:get_transcript_delta_before(self.pending_assistant)
+  local base = previous
+  if prefix and prefix ~= "" then
+    base = previous ~= "" and (previous .. "\n\n" .. prefix) or prefix
+  end
   local heading = "## Assistant\n\n"
-  local markdown = (previous ~= "" and "\n\n" or "") .. heading
-  self.streaming_assistant_base_markdown = previous
+  local markdown = (base ~= "" and "\n\n" or "") .. heading
+  self.streaming_assistant_base_markdown = base
   self.transcript:append_text(markdown)
-  self.transcript_markdown_text = previous .. markdown
+  self.transcript_markdown_text = base .. markdown
   -- The rendered view now contains a temporary assistant heading, but the
   -- streamed body is held by MarkdownView as partial text rather than in
   -- transcript_markdown_text. Do not cache a normal conversation snapshot here:
@@ -1162,14 +1196,22 @@ function PromptView:update_streaming_activity_transcript()
 
   local follow_bottom
   if self.streaming_activity_partial_message ~= message then
+    if self.streaming_activity_partial_message then
+      self:commit_streaming_activity_transcript()
+    end
     follow_bottom = self:with_transcript_scroll_policy(function()
       local previous = self.transcript_markdown_text or ""
-      local heading = (previous ~= "" and "\n\n" or "") .. "## Reasoning\n\n"
-      self.streaming_activity_base_markdown = previous
+      local prefix = self:get_transcript_delta_before(message)
+      local base = previous
+      if prefix and prefix ~= "" then
+        base = previous ~= "" and (previous .. "\n\n" .. prefix) or prefix
+      end
+      local heading = (base ~= "" and "\n\n" or "") .. "## Reasoning\n\n"
+      self.streaming_activity_base_markdown = base
       self.streaming_activity_partial_message = message
       self.streaming_activity_heading_committed = true
       self.transcript:append_text(heading)
-      self.transcript_markdown_text = previous .. heading
+      self.transcript_markdown_text = base .. heading
       self.transcript_snapshot = nil
       self.force_transcript_set = true
       self.pending_transcript_snapshot = nil
@@ -1210,7 +1252,8 @@ function PromptView:commit_streaming_activity_transcript()
     end
   end, { scroll = false })
   self.transcript_markdown_text = final_markdown
-  self.transcript_snapshot = self:make_transcript_snapshot()
+  local index = find_message_index(self.conversation and self.conversation.messages, message)
+  self.transcript_snapshot = index and self:make_transcript_snapshot(index) or nil
   self.pending_transcript_snapshot = nil
   self.force_transcript_set = nil
   self.streaming_activity_partial_message = nil
@@ -1237,23 +1280,32 @@ function PromptView:commit_streaming_transcript(assistant_message)
 
   local previous = self.transcript_markdown_text or ""
   local appended_markdown
+  local commit_body
   if self.streaming_assistant_heading_committed then
     previous = self.streaming_assistant_base_markdown or ""
     appended_markdown = (previous ~= "" and "\n\n" or "") .. markdown
+    local heading = "## Assistant\n\n"
+    if markdown:sub(1, #heading) == heading then
+      commit_body = markdown:sub(#heading + 1)
+    else
+      commit_body = markdown
+    end
   else
     appended_markdown = (previous ~= "" and "\n\n" or "") .. markdown
   end
   local final_markdown = previous .. appended_markdown
   local follow_bottom = self:with_transcript_scroll_policy(function()
     if self.streaming_assistant_heading_committed then
-      self.transcript:set_text(final_markdown)
+      self.transcript:commit_partial_text(commit_body)
     else
       self.transcript:commit_partial_text(appended_markdown)
     end
   end, { scroll = false })
   self.transcript_markdown_text = final_markdown
-  self.transcript_snapshot = self:make_transcript_snapshot()
+  local index = find_message_index(self.conversation and self.conversation.messages, assistant_message)
+  self.transcript_snapshot = index and self:make_transcript_snapshot(index) or nil
   self.pending_transcript_snapshot = nil
+  self.force_transcript_set = nil
   self.pending_streaming_transcript_text = nil
   self.streaming_transcript_follow_bottom = nil
   self.streaming_transcript_last_scroll_y = nil
@@ -1312,24 +1364,50 @@ function PromptView:refresh_controls()
 end
 
 ---Handle make transcript snapshot.
-function PromptView:make_transcript_snapshot()
+---@param up_to_index integer|nil
+function PromptView:make_transcript_snapshot(up_to_index)
   local messages = self.conversation and self.conversation.messages or {}
-  local last = messages[#messages]
-  local visible_count = 0
-  for _, msg in ipairs(messages) do
-    if msg.role ~= "system" and not (msg.meta and msg.meta.provider_only) then
-      visible_count = visible_count + 1
-    end
-  end
+  local count = math.min(up_to_index or #messages, #messages)
+  local last = count > 0 and messages[count] or nil
   return {
     title = self.conversation and self.conversation.title,
-    count = #messages,
-    visible_count = visible_count,
+    count = count,
     last = last,
     last_role = last and last.role,
     last_message = last and last.message or nil,
-    last_markdown = self.conversation and self.conversation:message_to_markdown(last) or nil
+    last_markdown = self.conversation and last and self.conversation:message_to_markdown(last) or nil
   }
+end
+
+---Return markdown for messages between the transcript snapshot and a target message.
+---@param target table|nil
+---@return string|nil delta
+function PromptView:get_transcript_delta_before(target)
+  local conversation = self.conversation
+  if not conversation then return nil end
+  local messages = conversation.messages or {}
+  local index = find_message_index(messages, target)
+  if not index then return nil end
+  local snapshot = self.transcript_snapshot
+  if not snapshot or snapshot.title ~= conversation.title then return nil end
+  if snapshot.count == index - 1 then return "" end
+  if snapshot.count > index - 1 then return nil end
+  if snapshot.count > 0 then
+    local anchor = messages[snapshot.count]
+    if anchor ~= snapshot.last or anchor.role ~= snapshot.last_role then return nil end
+    if anchor.message ~= snapshot.last_message then return nil end
+    if anchor.role == "activity"
+      and conversation:message_to_markdown(anchor) ~= snapshot.last_markdown
+    then
+      return nil
+    end
+  end
+  local parts = {}
+  for message_index = snapshot.count + 1, index - 1 do
+    local markdown = conversation:message_to_markdown(messages[message_index])
+    if markdown then parts[#parts + 1] = markdown end
+  end
+  return table.concat(parts, "\n\n")
 end
 
 ---Return the conversation markdown.
@@ -1339,24 +1417,23 @@ function PromptView:get_conversation_markdown()
   local cached = self.transcript_markdown_text
   local snapshot = self.transcript_snapshot
   local messages = conversation.messages or {}
+  local count = #messages
   if cached and snapshot and snapshot.title == conversation.title then
-    if snapshot.visible_count > 0 and #messages == snapshot.count + 1 then
-      local markdown = conversation:message_to_markdown(messages[#messages])
-      if markdown then
-        self.pending_transcript_snapshot = self:make_transcript_snapshot()
-        return cached .. "\n\n" .. markdown
-      end
-    elseif #messages == snapshot.count then
-      local last = messages[#messages]
-      if last
-        and last == snapshot.last
-        and last.role == snapshot.last_role
-        and type(last.message) == "string"
-        and type(snapshot.last_message) == "string"
-        and last.message:sub(1, #snapshot.last_message) == snapshot.last_message
-      then
-        local current_markdown = conversation:message_to_markdown(last)
+    if count == snapshot.count then
+      local last = messages[count]
+      if last and last == snapshot.last and last.role == snapshot.last_role then
+        local message_changed = last.message ~= snapshot.last_message
+        local current_markdown = snapshot.last_markdown
+        if message_changed or last.role == "activity" then
+          current_markdown = conversation:message_to_markdown(last)
+        end
+        if not message_changed and current_markdown == snapshot.last_markdown then
+          return cached
+        end
         if last.role == "assistant"
+          and type(last.message) == "string"
+          and type(snapshot.last_message) == "string"
+          and last.message:sub(1, #snapshot.last_message) == snapshot.last_message
           and type(current_markdown) == "string"
           and type(snapshot.last_markdown) == "string"
           and current_markdown:sub(1, #snapshot.last_markdown) == snapshot.last_markdown
@@ -1367,12 +1444,53 @@ function PromptView:get_conversation_markdown()
             return cached .. delta
           end
           return cached
-        elseif last.message ~= snapshot.last_message then
+        end
+        local old_markdown = snapshot.last_markdown
+        if old_markdown == current_markdown then
+          self.pending_transcript_snapshot = self:make_transcript_snapshot()
+          return cached
+        end
+        if type(old_markdown) == "string" and old_markdown ~= ""
+          and #cached >= #old_markdown
+          and cached:sub(-#old_markdown) == old_markdown
+        then
+          local updated = cached:sub(1, #cached - #old_markdown) .. (current_markdown or "")
           self.force_transcript_set = true
           self.pending_transcript_snapshot = self:make_transcript_snapshot()
-          return conversation:to_markdown()
+          return updated
         end
-        return cached
+        self.force_transcript_set = true
+        local markdown = conversation:to_markdown()
+        self.pending_transcript_snapshot = self:make_transcript_snapshot()
+        return markdown
+      end
+    elseif count > snapshot.count then
+      local anchor_ok = snapshot.count == 0
+        or (messages[snapshot.count] == snapshot.last
+          and snapshot.last.role == snapshot.last_role)
+      if anchor_ok then
+        local old_last_changed = false
+        if snapshot.count > 0 then
+          local anchor = messages[snapshot.count]
+          old_last_changed = anchor.message ~= snapshot.last_message
+          if not old_last_changed and anchor.role == "activity" then
+            old_last_changed = conversation:message_to_markdown(anchor) ~= snapshot.last_markdown
+          end
+        end
+        if not old_last_changed then
+          local parts = {}
+          for index = snapshot.count + 1, count do
+            local markdown = conversation:message_to_markdown(messages[index])
+            if markdown then parts[#parts + 1] = markdown end
+          end
+          self.pending_transcript_snapshot = self:make_transcript_snapshot()
+          if #parts == 0 then
+            return cached
+          end
+          local delta = table.concat(parts, "\n\n")
+          if cached ~= "" then delta = "\n\n" .. delta end
+          return cached .. delta
+        end
       end
     end
   end
@@ -1567,7 +1685,7 @@ function PromptView:deliver_queued_prompts(count, acknowledged)
     { autosave = false, meta = { provider_only = true, queued_continuation = true } })
   for _ = 1, count do table.remove(self.prompt_queue, 1) end
   self.prompt_queue_revision = self.prompt_queue_revision + 1
-  self.conversation:save()
+  self.conversation:save_delta()
   self:refresh()
   return true
 end
@@ -1631,7 +1749,7 @@ function PromptView:dispatch_prompt_turn(text)
   local generation = self.submit_generation
   self.active_prompt_turn = true
   self.streaming_transcript_manual_scroll = nil
-  self.conversation:add("user", text)
+  self.conversation:add("user", text, { autosave = false })
   self:refresh()
   if self.transcript then
     self.streaming_transcript_follow_bottom = true
@@ -1671,8 +1789,20 @@ function PromptView:dispatch_prompt_turn(text)
   end
   ---Handle finalize pending assistant.
   local function finalize_pending_assistant(force)
-    if self.pending_assistant and (force or self.pending_assistant.message == "") then
-      self.conversation:remove(self.pending_assistant)
+    if self.streaming_activity_partial_message then
+      self:commit_streaming_activity_transcript()
+    end
+    local pending = self.pending_assistant
+    if pending then
+      if force or pending.message == "" then
+        self.conversation:remove(pending)
+        if self.streaming_assistant_heading_committed then
+          self.transcript_snapshot = nil
+          self.force_transcript_set = true
+        end
+      else
+        self:commit_streaming_transcript(pending)
+      end
     end
     self.pending_assistant = nil
     self.pending_assistant_stream_kind = nil
@@ -1696,6 +1826,10 @@ function PromptView:dispatch_prompt_turn(text)
     if not self.pending_assistant then return end
     if self.pending_assistant.message == "" then
       self.conversation:remove(self.pending_assistant)
+      if self.streaming_assistant_heading_committed then
+        self.transcript_snapshot = nil
+        self.force_transcript_set = true
+      end
     else
       self:commit_streaming_transcript(self.pending_assistant)
     end
@@ -1839,7 +1973,7 @@ function PromptView:dispatch_prompt_turn(text)
     self:commit_streaming_activity_transcript()
     if ok then
       if meta and meta.done and (response == nil or response == "") and not self.pending_assistant then
-        self.conversation:save()
+        self.conversation:save_delta()
         self.active_prompt_turn = false
         self:ensure_conversation_title()
         self:refresh()
@@ -1883,7 +2017,7 @@ function PromptView:dispatch_prompt_turn(text)
         self.pending_assistant = nil
         self.pending_assistant_stream_kind = nil
         self.pending_assistant_stream_id = nil
-        self.conversation:save()
+        self.conversation:save_delta()
         self.active_prompt_turn = false
         self:ensure_conversation_title()
       elseif self:update_streaming_transcript() then
@@ -1892,48 +2026,15 @@ function PromptView:dispatch_prompt_turn(text)
     else
       if err == "request cancelled" then
         self.prompt_queue_paused = #self.prompt_queue > 0
-        if self.pending_assistant and self.pending_assistant.message == "" then
-          self.conversation:remove(self.pending_assistant)
-        end
-        self.pending_assistant = nil
-        self.pending_assistant_stream_kind = nil
-        self.pending_assistant_stream_id = nil
-        self.pending_streaming_transcript_text = nil
-        self.streaming_transcript_follow_bottom = nil
-        self.streaming_transcript_last_scroll_y = nil
-        self.streaming_assistant_heading_committed = nil
-        self.streaming_assistant_base_markdown = nil
-        self.streaming_activity_partial_message = nil
-        self.streaming_activity_base_markdown = nil
-        self.streaming_activity_heading_committed = nil
-        self.last_streaming_transcript_refresh = nil
-        if self.transcript and self.transcript.clear_partial_text then
-          self.transcript:clear_partial_text()
-        end
+        finalize_pending_assistant()
         self.active_prompt_turn = false
         self:refresh()
         return
       end
-      if self.pending_assistant and self.pending_assistant.message == "" then
-        self.conversation:remove(self.pending_assistant)
-      end
-      self.conversation:add("error", err or "request failed")
+      finalize_pending_assistant()
+      self.conversation:add("error", err or "request failed", { autosave = false })
+      self.conversation:save_delta()
       self.prompt_queue_paused = #self.prompt_queue > 0
-      self.pending_assistant = nil
-      self.pending_assistant_stream_kind = nil
-      self.pending_assistant_stream_id = nil
-      self.pending_streaming_transcript_text = nil
-      self.streaming_transcript_follow_bottom = nil
-      self.streaming_transcript_last_scroll_y = nil
-      self.streaming_assistant_heading_committed = nil
-      self.streaming_assistant_base_markdown = nil
-      self.streaming_activity_partial_message = nil
-      self.streaming_activity_base_markdown = nil
-      self.streaming_activity_heading_committed = nil
-      self.last_streaming_transcript_refresh = nil
-      if self.transcript and self.transcript.clear_partial_text then
-        self.transcript:clear_partial_text()
-      end
       self.active_prompt_turn = false
     end
     self:refresh()
@@ -2444,7 +2545,7 @@ function PromptView:cancel()
   if self.backend then self.backend:cancel() end
   if self.backend and self.backend.finish_request then self.backend:finish_request() end
   if self.agent and self.agent.set_loading then self.agent:set_loading(false) end
-  self.conversation:set_status("cancelled")
+  self.conversation:set_status("cancelled", { autosave = false })
   self.pending_assistant = nil
   self.active_prompt_turn = false
   self.pending_user_input_request = nil
@@ -2454,6 +2555,9 @@ function PromptView:cancel()
   self.pending_local_ui_request = nil
   if self.conversation and self.conversation.drop_unresolved_tool_calls then
     self.conversation:drop_unresolved_tool_calls({ autosave = false })
+  end
+  if self.conversation and self.conversation.save_delta then
+    self.conversation:save_delta()
   end
   self.pending_streaming_transcript_text = nil
   self.streaming_transcript_follow_bottom = nil
@@ -2506,7 +2610,7 @@ function PromptView:rename_conversation(title)
     self.conversation.title = title
     self.name = title
     self.conversation:touch()
-    self.conversation:save()
+    self.conversation:save_delta()
     self:refresh()
   end
 
@@ -2654,7 +2758,7 @@ function PromptView:open_model_dialog()
       self.conversation.model = model
       self.conversation.reasoning_effort = reasoning_effort
       self.conversation:touch()
-      self.conversation:save()
+      self.conversation:save_delta()
       self:refresh()
     end
     dialog:show()

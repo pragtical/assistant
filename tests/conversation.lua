@@ -359,6 +359,107 @@ test.describe("assistant conversation", function()
     test.equal(#index.items, 0)
   end)
 
+  test.it("persists appended messages through an incremental journal", function()
+    local conversation = Conversation(Ollama(), root)
+    conversation.title = "Journal Test"
+    conversation:add("user", "first", { autosave = false })
+    conversation:add("assistant", "first answer", { autosave = false })
+    test.equal(conversation:save(), true)
+    local path = Conversation.session_path(root, conversation.id)
+    local before = assert(system.get_file_info(path))
+
+    conversation:add("user", "second", { autosave = false })
+    conversation:add("assistant", "second answer", { autosave = false })
+    conversation.title = "Journal Updated"
+    conversation:set_usage({ total_tokens = 42 })
+    conversation:touch()
+    test.equal(conversation:save_delta(), true)
+
+    local after = assert(system.get_file_info(path))
+    test.equal(after.size, before.size)
+    test.not_nil(system.get_file_info(Conversation.journal_path(root, conversation.id)))
+
+    local loaded = Conversation.load(conversation.id, root)
+    test.not_nil(loaded)
+    test.equal(#loaded.messages, #conversation.messages)
+    test.equal(loaded.messages[#loaded.messages].message, "second answer")
+    test.equal(loaded.title, "Journal Updated")
+    test.equal(loaded.usage.total_tokens, 42)
+    test.equal(jsonutil.encode(loaded:to_provider_messages()), jsonutil.encode(conversation:to_provider_messages()))
+
+    local listed
+    for _, item in ipairs(Conversation.list(root)) do
+      if item.id == conversation.id then listed = item end
+    end
+    test.equal(listed.title, "Journal Updated")
+
+    conversation.usage = nil
+    conversation:touch()
+    test.equal(conversation:save_delta(), true)
+    loaded = Conversation.load(conversation.id, root)
+    test.equal(loaded.usage, nil)
+
+    test.equal(conversation:save(), true)
+    test.equal(system.get_file_info(Conversation.journal_path(root, conversation.id)), nil)
+    loaded = Conversation.load(conversation.id, root)
+    test.equal(#loaded.messages, #conversation.messages)
+    test.equal(loaded.title, "Journal Updated")
+  end)
+
+  test.it("removes pending journal data when deleting a session", function()
+    local conversation = Conversation(Ollama(), root)
+    conversation:add("user", "hello", { autosave = false })
+    conversation:save()
+    conversation:add("assistant", "world", { autosave = false })
+    test.equal(conversation:save_delta(), true)
+    test.not_nil(system.get_file_info(Conversation.journal_path(root, conversation.id)))
+
+    test.equal(Conversation.delete(conversation.id, root), true)
+    test.equal(system.get_file_info(Conversation.session_path(root, conversation.id)), nil)
+    test.equal(system.get_file_info(Conversation.journal_dir(root, conversation.id)), nil)
+    test.equal(#Conversation.list(root), 0)
+  end)
+
+  test.it("falls back to a full save when the saved prefix changes", function()
+    local conversation = Conversation(Ollama(), root)
+    local first = conversation:add("user", "first", { autosave = false })
+    conversation:add("assistant", "answer", { autosave = false })
+    conversation:save()
+    conversation:add("user", "second", { autosave = false })
+    test.equal(conversation:save_delta(), true)
+    test.not_nil(system.get_file_info(Conversation.journal_path(root, conversation.id)))
+
+    conversation:remove(first)
+    conversation:add("user", "replacement", { autosave = false })
+    test.equal(conversation:save_delta(), true)
+    test.equal(system.get_file_info(Conversation.journal_path(root, conversation.id)), nil)
+    local loaded = Conversation.load(conversation.id, root)
+    test.equal(#loaded.messages, #conversation.messages)
+    test.equal(loaded.messages[#loaded.messages].message, "replacement")
+    for _, message in ipairs(loaded.messages) do
+      test.ok(message.message ~= "first")
+    end
+  end)
+
+  test.it("ignores a pending journal whose base no longer matches", function()
+    local conversation = Conversation(Ollama(), root)
+    conversation:add("user", "first", { autosave = false })
+    conversation:save()
+    local main_count = #conversation.messages
+    conversation:add("assistant", "second", { autosave = false })
+    test.equal(conversation:save_delta(), true)
+
+    local journal_path = Conversation.journal_path(root, conversation.id)
+    local journal = assert(loadfile(journal_path, "t", {})())
+    journal.base_count = main_count - 1
+    write_table(journal_path, journal)
+
+    local loaded = Conversation.load(conversation.id, root)
+    test.not_nil(loaded)
+    test.equal(#loaded.messages, main_count)
+    test.equal(loaded.messages[main_count].message, "first")
+  end)
+
   test.it("rebuilds a stale conversations index from session files", function()
     local conversation = Conversation(Ollama(), root)
     conversation.title = "First"

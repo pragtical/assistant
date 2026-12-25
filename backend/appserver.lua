@@ -1024,7 +1024,7 @@ local function apply_message(agent, conversation, msg, state, callback)
     conversation:set_usage(nil)
     emit_update(callback, state, state.response, { partial = true, event = "activity_update" }, true)
   elseif msg.method == "thread/name/updated" then
-    if type(params.threadName) == "string" then conversation.title = params.threadName; conversation:save() end
+    if type(params.threadName) == "string" then conversation.title = params.threadName; conversation:touch(); conversation:save_delta() end
     emit_update(callback, state, state.response, { event = "title_update", partial = true }, true)
   elseif msg.method == "thread/settings/updated" then
     state.backend:sync_thread(agent, conversation, params.threadSettings or params)

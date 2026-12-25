@@ -38,7 +38,7 @@ function M.install(Class, h)
         entry = conversation:add("assistant", response, { autosave = false, meta = { codex_item_id = id } })
         if id then self.idle_assistants[id] = entry end
       else entry.message = response; conversation:touch() end
-      if meta.item_completed then conversation:save() end
+      if meta.item_completed then conversation:save_delta() end
     end
     if self.on_event then self.on_event(ok, err, response, meta) end
   end
@@ -83,7 +83,7 @@ function M.install(Class, h)
               if state == self.background_state and state.done then
                 self.background_state = nil
                 if not self.turn_state then self.active = false; self.event_agent:set_loading(false) end
-                current:save()
+                current:save_delta()
                 self:idle_event(true, nil, nil, { event = "background_turn_done" })
               end
             elseif msg.id ~= nil and msg.method then
@@ -515,7 +515,7 @@ function M.install(Class, h)
         agent.reasoning_effort_inherited = false
       end
       self:session_options(agent)
-      conversation:touch(); conversation:save()
+      conversation:touch(); conversation:save_delta()
       callback(true)
     end, { load = true })
   end
@@ -570,7 +570,7 @@ function M.install(Class, h)
 
   function Class:restore_session(agent, conversation, callback)
     self:query(agent, conversation, nil, {}, function(ok, err)
-      if ok then conversation:save() end
+      if ok then conversation:save_delta() end
       callback(ok, err)
     end, { load = true, restore = true })
   end

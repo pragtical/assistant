@@ -347,7 +347,8 @@ local function add_tool_result(agent, conversation, call, result, status)
       status = status,
       provider_message = provider_messages[1],
       provider_messages = provider_messages
-    }
+    },
+    autosave = false
   })
 end
 
@@ -907,7 +908,9 @@ end
 ---@param text string
 ---@return string
 local function audit_preview(text)
-  text = tostring(text or ""):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+  text = tostring(text or "")
+  if #text > 16384 then text = text:sub(1, 16384) end
+  text = text:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
   if #text > 220 then text = text:sub(1, 220) .. "..." end
   return text
 end
@@ -1356,11 +1359,6 @@ function HttpBackend:send(agent, conversation, callback)
   local tools_enabled = has_tool_payload(agent)
   local parse_tools = can_parse_tool_calls(agent)
 
-  ---Save the completed conversation without rewriting provider history.
-  local function save_after_done()
-    if conversation and conversation.save then conversation:save() end
-  end
-
   ---Show a one-shot reasoning activity for a non-streaming response.
   ---The streaming path emits reasoning incrementally via emit_reasoning; this
   ---mirrors it so reasoning is still shown when SSE streaming is disabled.
@@ -1410,7 +1408,6 @@ function HttpBackend:send(agent, conversation, callback)
       usage = final_usage
     }, finish_meta or {})
     callback(true, nil, text or "", meta)
-    save_after_done()
     if auto_implement_plan then
       callback(true, nil, nil, {
         event = "implement_plan_request",
@@ -1613,7 +1610,8 @@ function HttpBackend:send(agent, conversation, callback)
         meta = {
           call = call,
           provider_message = provider_message
-        }
+        },
+        autosave = false
       })
       add_tool_activity(agent, conversation, call, "requested")
       notify_activity_update({ force_transcript = true })
@@ -1910,7 +1908,6 @@ function HttpBackend:send(agent, conversation, callback)
           elseif has_streamed_tool_calls and final_is_completed_plan then
             local calls = finalize_stream_tool_calls(streamed_tool_calls)
             if calls_include_tool(agent, calls, "implement_plan") then
-              save_after_done()
               chunks = {}
               attach_reasoning_content_to_calls(agent, calls, reasoning_text)
               request_tool_approval(calls, round or 0, true)
@@ -1924,13 +1921,11 @@ function HttpBackend:send(agent, conversation, callback)
               })
             end
           elseif has_streamed_tool_calls and not plan_completed then
-            save_after_done()
             chunks = {}
             local calls = finalize_stream_tool_calls(streamed_tool_calls)
             attach_reasoning_content_to_calls(agent, calls, reasoning_text)
             request_tool_approval(calls, round or 0, true)
           elseif text_tool_calls and #text_tool_calls > 0 and not final_should_auto_implement then
-            save_after_done()
             chunks = {}
             partial_text = ""
             attach_reasoning_content_to_calls(agent, text_tool_calls, reasoning_text)
@@ -2023,7 +2018,6 @@ function HttpBackend:send(agent, conversation, callback)
             and contains_completed_plan(response_text)
           if tool_calls and #tool_calls > 0 and response_is_completed_plan then
             if calls_include_tool(agent, tool_calls, "implement_plan") then
-              save_after_done()
               attach_reasoning_content_to_calls(agent, tool_calls, reasoning_content)
               request_tool_approval(tool_calls, round, false)
             else
@@ -2033,7 +2027,6 @@ function HttpBackend:send(agent, conversation, callback)
               })
             end
           elseif tool_calls and #tool_calls > 0 then
-            save_after_done()
             attach_reasoning_content_to_calls(agent, tool_calls, reasoning_content)
             request_tool_approval(tool_calls, round, false)
           else

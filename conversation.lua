@@ -76,11 +76,16 @@ local function read_file(path)
   local fp = io.open(path, "rb")
   if not fp then return nil end
   local chunks = {}
+  local total = 0
   while true do
     local chunk = fp:read(FILE_CHUNK_SIZE)
     if not chunk then break end
     table.insert(chunks, chunk)
-    yield_ui()
+    total = total + #chunk
+    if total >= 1024 * 1024 then
+      total = 0
+      yield_ui()
+    end
   end
   fp:close()
   yield_ui()
@@ -387,6 +392,56 @@ function Conversation.session_path(project_dir, id)
   return Conversation.sessions_dir(project_dir) .. PATHSEP .. assert(sanitize_id(id), "invalid session id") .. ".lua"
 end
 
+---Directory for pending incremental session data.
+---@param project_dir string|nil
+---@param id string
+---@return string
+function Conversation.journal_dir(project_dir, id)
+  return Conversation.sessions_dir(project_dir) .. PATHSEP
+    .. assert(sanitize_id(id), "invalid session id") .. ".pending"
+end
+
+---Path for pending incremental session data.
+---@param project_dir string|nil
+---@param id string
+---@return string
+function Conversation.journal_path(project_dir, id)
+  return Conversation.journal_dir(project_dir, id) .. PATHSEP .. "data" .. PATHSEP .. "journal.lua"
+end
+
+---Remove pending incremental session data.
+---@param project_dir string|nil
+---@param id string
+local function clear_journal(project_dir, id)
+  local directory = Conversation.journal_dir(project_dir, id)
+  if not system.get_file_info(directory) then return end
+  storage.clear("data", nil, directory)
+  os.remove(directory)
+end
+
+local JOURNAL_METADATA_FIELDS = {
+  "title", "agent", "backend", "model", "reasoning_effort", "collaboration_mode",
+  "local_compaction", "assistant_plan", "codex_thread_id", "acp_session_id",
+  "options", "usage", "approved_command_prefixes", "approved_tools", "status",
+  "updated_at", "project_instructions_loaded", "memories_loaded",
+  "context_snapshot", "instruction_context", "environment_context"
+}
+
+local function apply_journal_metadata(decoded, journal)
+  if type(journal.cleared) == "table" then
+    for _, field in ipairs(journal.cleared) do
+      if field ~= "id" and field ~= "project_dir" and field ~= "created_at" then
+        decoded[field] = nil
+      end
+    end
+  end
+  for key, value in pairs(journal.metadata) do
+    if key ~= "id" and key ~= "project_dir" and key ~= "created_at" then
+      decoded[key] = value
+    end
+  end
+end
+
 ---Handle raw responses path.
 ---@param project_dir string|nil
 ---@param id string
@@ -582,12 +637,13 @@ end
 ---@param index_path string
 ---@param mapper fun(item: table): table
 ---@param sorter fun(items: table[])
+---@param loader? fun(path: string): table|nil
 ---@return table[] items
-local function rebuild_index(project_dir, item_dir, index_path, mapper, sorter)
+local function rebuild_index(project_dir, item_dir, index_path, mapper, sorter, loader)
   local items = {}
   for _, filename in ipairs(stored_keys(item_dir)) do
     if filename:match("%.lua$") then
-      local decoded = load_table(item_dir .. PATHSEP .. filename)
+      local decoded = (loader or load_table)(item_dir .. PATHSEP .. filename)
       if type(decoded) == "table" then
         table.insert(items, mapper(decoded))
       end
@@ -820,6 +876,12 @@ function Conversation:new(agent, project_dir)
   self.approved_command_prefixes = {}
   self.approved_tools = {}
   self.messages = {}
+  self._unresolved_tool_call_ids = nil
+  self._session_message_count = nil
+  self._session_anchor = nil
+  self._has_saved_session = false
+  self._journal_active = false
+  self._dirty = false
   self.created_at = now()
   self.updated_at = self.created_at
   self.project_instructions = Conversation.read_project_instructions(self.project_dir)
@@ -842,6 +904,7 @@ end
 ---Refresh the conversation update timestamp.
 function Conversation:touch()
   self.updated_at = now()
+  self._dirty = true
 end
 
 ---Only migrate generated legacy prompts whose saved fragments still match.
@@ -935,7 +998,7 @@ function Conversation:refresh_context(agent)
   self.memories = memories
   self.context_snapshot = snapshot
   self.instruction_context = { version = 1, assistant = role_message, project = project }
-  if changed then self:touch(); self:save() end
+  if changed then self:touch(); self:save_delta() end
   return changed
 end
 
@@ -972,50 +1035,9 @@ function Conversation:refresh_environment_context(agent, options)
   self.environment_context = snapshot
   self:touch()
   if not (options and options.autosave == false) then
-    self:save()
+    self:save_delta()
   end
   return true
-end
-
----Add add.
----@param role string
----@param message string
----@param options table|nil
----@return table entry
-function Conversation:add(role, message, options)
-  assert(VALID_ROLES[role], "invalid assistant message role: " .. tostring(role))
-  local entry = {
-    role = role,
-    message = message or "",
-    meta = options and options.meta or nil,
-    created_at = now()
-  }
-  table.insert(self.messages, entry)
-  self:touch()
-  if not (options and options.autosave == false) then
-    self:save()
-  end
-  return entry
-end
-
----Handle last.
----@return table|nil
-function Conversation:last()
-  return self.messages[#self.messages]
-end
-
----Handle remove.
----@param entry table
----@return boolean removed
-function Conversation:remove(entry)
-  for i, item in ipairs(self.messages) do
-    if item == entry then
-      table.remove(self.messages, i)
-      self:touch()
-      return true
-    end
-  end
-  return false
 end
 
 ---Return the provider tool call id from a transcript message.
@@ -1038,9 +1060,63 @@ local function tool_call_id(msg)
   end
 end
 
+---Add add.
+---@param role string
+---@param message string
+---@param options table|nil
+---@return table entry
+function Conversation:add(role, message, options)
+  assert(VALID_ROLES[role], "invalid assistant message role: " .. tostring(role))
+  local entry = {
+    role = role,
+    message = message or "",
+    meta = options and options.meta or nil,
+    created_at = now()
+  }
+  table.insert(self.messages, entry)
+  local unresolved = self._unresolved_tool_call_ids
+  if unresolved then
+    local id = tool_call_id(entry)
+    if id then
+      if role == "tool_call" then
+        unresolved[id] = true
+      elseif role == "tool_result" then
+        unresolved[id] = nil
+      end
+    end
+  end
+  self:touch()
+  if not (options and options.autosave == false) then
+    self:save_delta()
+  end
+  return entry
+end
+
+---Handle last.
+---@return table|nil
+function Conversation:last()
+  return self.messages[#self.messages]
+end
+
+---Handle remove.
+---@param entry table
+---@return boolean removed
+function Conversation:remove(entry)
+  for i, item in ipairs(self.messages) do
+    if item == entry then
+      table.remove(self.messages, i)
+      self._unresolved_tool_call_ids = nil
+      self:touch()
+      return true
+    end
+  end
+  return false
+end
+
 ---Return unresolved tool call ids.
 ---@return table<string, boolean> ids
 function Conversation:unresolved_tool_call_ids()
+  if self._unresolved_tool_call_ids then return self._unresolved_tool_call_ids end
   local calls = {}
   local results = {}
   for _, msg in ipairs(self.messages or {}) do
@@ -1054,6 +1130,7 @@ function Conversation:unresolved_tool_call_ids()
   for id in pairs(results) do
     calls[id] = nil
   end
+  self._unresolved_tool_call_ids = calls
   return calls
 end
 
@@ -1089,9 +1166,10 @@ function Conversation:drop_unresolved_tool_calls(options)
     end
   end
   if removed > 0 then
+    self._unresolved_tool_call_ids = nil
     self:touch()
     if not (options and options.autosave == false) then
-      self:save()
+      self:save_delta()
     end
   end
   return removed
@@ -1100,6 +1178,7 @@ end
 ---Remove all transcript messages and persist the empty session.
 function Conversation:clear()
   self.messages = {}
+  self._unresolved_tool_call_ids = nil
   self:touch()
   self:save()
 end
@@ -1192,7 +1271,7 @@ function Conversation:record_local_compaction(summary, metadata)
     autosave = false
   })
   self:touch()
-  self:save()
+  self:save_delta()
   return true
 end
 
@@ -1224,7 +1303,7 @@ function Conversation:to_compaction_markdown(message_count)
       end
       parts[#parts + 1] = "## " .. message.role .. "\n\n" .. content
     end
-    if index % 50 == 0 then yield_ui() end
+    if index % 200 == 0 then yield_ui() end
   end
   return table.concat(parts, "\n\n")
 end
@@ -1236,7 +1315,7 @@ function Conversation:set_status(status, options)
   self.status = status
   self:touch()
   if not (options and options.autosave == false) then
-    self:save()
+    self:save_delta()
   end
 end
 
@@ -1296,7 +1375,7 @@ function Conversation:to_markdown()
   for i, msg in ipairs(self.messages) do
     local markdown = self:message_to_markdown(msg)
     if markdown then table.insert(parts, markdown) end
-    if i % 50 == 0 then yield_ui() end
+    if i % 250 == 0 then yield_ui() end
   end
   if #parts == 1 then
     table.insert(parts, markdown_quote("Start a prompt below to begin."))
@@ -1392,7 +1471,7 @@ function Conversation:to_provider_messages()
       end
       table.insert(messages, provider_message)
     end
-    if i % 50 == 0 then yield_ui() end
+    if i % 1000 == 0 then yield_ui() end
   end
   if compaction and compaction.summary and compaction.summary ~= "" then
     local insert_at = #messages + 1
@@ -1484,6 +1563,12 @@ function Conversation.from_state(state)
   conversation.context_snapshot = state.context_snapshot
   conversation.instruction_context = state.instruction_context
   conversation.environment_context = state.environment_context
+  conversation._unresolved_tool_call_ids = nil
+  conversation._session_message_count = nil
+  conversation._session_anchor = nil
+  conversation._has_saved_session = false
+  conversation._journal_active = false
+  conversation._dirty = false
   return conversation
 end
 
@@ -1500,7 +1585,7 @@ function Conversation:approve_command_prefix(prefix)
   table.insert(self.approved_command_prefixes, prefix)
   table.sort(self.approved_command_prefixes)
   self:touch()
-  self:save()
+  self:save_delta()
   return true
 end
 
@@ -1530,7 +1615,7 @@ function Conversation:approve_tool(name)
   table.insert(self.approved_tools, name)
   table.sort(self.approved_tools)
   self:touch()
-  self:save()
+  self:save_delta()
   return true
 end
 
@@ -1554,6 +1639,73 @@ function Conversation:save()
   local state = self:to_state()
   local ok = write_table(path, state)
   if ok then
+    clear_journal(self.project_dir, self.id)
+    self._has_saved_session = true
+    self._session_message_count = #(self.messages or {})
+    self._session_anchor = self._session_message_count > 0
+      and self.messages[self._session_message_count] or nil
+    self._journal_active = false
+    self._dirty = false
+    upsert_index_item(
+      self.project_dir,
+      Conversation.conversations_index_path(self.project_dir),
+      conversation_index_item(state),
+      sort_conversation_items
+    )
+  end
+  return ok
+end
+
+---Persist messages appended after the last full session save.
+---@return boolean
+function Conversation:save_delta()
+  if self.save ~= Conversation.save then
+    return self:save()
+  end
+  if not self.project_dir then return false end
+  local messages = self.messages or {}
+  local base_count = self._session_message_count
+  local valid = self._has_saved_session and base_count ~= nil
+    and base_count >= 0 and base_count <= #messages
+  if valid and base_count > 0 then
+    valid = self._session_anchor ~= nil and messages[base_count] == self._session_anchor
+  end
+  if not valid then
+    return self:save()
+  end
+  local state = self:to_state()
+  local metadata, cleared = {}, {}
+  for _, field in ipairs(JOURNAL_METADATA_FIELDS) do
+    local value = state[field]
+    if value ~= nil then
+      metadata[field] = value
+    else
+      cleared[#cleared + 1] = field
+    end
+  end
+  local journal_path = Conversation.journal_path(self.project_dir, self.id)
+  local delta_count = #messages - base_count
+  if delta_count > 0 then
+    local info = system.get_file_info(journal_path)
+    if delta_count >= 1000 or (info and tonumber(info.size) and info.size >= 8 * 1024 * 1024) then
+      return self:save()
+    end
+  end
+  local delta_messages = {}
+  for index = base_count + 1, #messages do
+    delta_messages[#delta_messages + 1] = messages[index]
+  end
+  local delta = {
+    version = 1,
+    base_count = base_count,
+    messages = delta_messages,
+    metadata = metadata,
+    cleared = cleared
+  }
+  local ok = write_table(journal_path, delta)
+  if ok then
+    self._journal_active = true
+    self._dirty = false
     upsert_index_item(
       self.project_dir,
       Conversation.conversations_index_path(self.project_dir),
@@ -1604,7 +1756,7 @@ function Conversation:append_raw_responses(entries)
     }) .. "\n"
     for index = 1, #line, FILE_CHUNK_SIZE do
       fp:write(line:sub(index, index + FILE_CHUNK_SIZE - 1))
-      yield_ui()
+      if index % (16 * FILE_CHUNK_SIZE) == 0 then yield_ui() end
     end
   end
   fp:close()
@@ -1627,7 +1779,30 @@ function Conversation.load(id, project_dir)
   local decoded = load_table(path)
   if type(decoded) ~= "table" then return nil end
   decoded.project_dir = decoded.project_dir or project_dir
-  return Conversation.from_state(decoded)
+  local main_count = type(decoded.messages) == "table" and #decoded.messages or 0
+  local journal = load_table(Conversation.journal_path(decoded.project_dir, decoded.id or id))
+  local journal_applied = false
+  if type(journal) == "table" and journal.base_count == main_count
+    and type(journal.messages) == "table" and type(journal.metadata) == "table"
+    and tostring(journal.metadata.updated_at or "") >= tostring(decoded.updated_at or "")
+  then
+    decoded.messages = decoded.messages or {}
+    for index = 1, #journal.messages do
+      decoded.messages[main_count + index] = journal.messages[index]
+    end
+    apply_journal_metadata(decoded, journal)
+    journal_applied = true
+  end
+  local conversation = Conversation.from_state(decoded)
+  if conversation then
+    conversation._has_saved_session = true
+    conversation._session_message_count = main_count
+    conversation._session_anchor = main_count > 0
+      and conversation.messages[main_count] or nil
+    conversation._journal_active = journal_applied
+    conversation._dirty = false
+  end
+  return conversation
 end
 
 ---List list.
@@ -1639,7 +1814,20 @@ function Conversation.list(project_dir)
   local index_path = Conversation.conversations_index_path(project_dir)
   local index = load_table(index_path)
   if index_matches_files(index, dir) then return index.items end
-  return rebuild_index(project_dir, dir, index_path, conversation_index_item, sort_conversation_items)
+  local function load_item(path)
+    local decoded = load_table(path)
+    if type(decoded) ~= "table" then return nil end
+    local main_count = type(decoded.messages) == "table" and #decoded.messages or 0
+    local journal = load_table(Conversation.journal_path(decoded.project_dir or project_dir, decoded.id))
+    if type(journal) == "table" and journal.base_count == main_count
+      and type(journal.metadata) == "table"
+      and tostring(journal.metadata.updated_at or "") >= tostring(decoded.updated_at or "")
+    then
+      apply_journal_metadata(decoded, journal)
+    end
+    return decoded
+  end
+  return rebuild_index(project_dir, dir, index_path, conversation_index_item, sort_conversation_items, load_item)
 end
 
 ---Delete delete.
@@ -1652,6 +1840,7 @@ function Conversation.delete(id, project_dir)
   if system.get_file_info(path) then
     storage.clear(storage_location(path))
     if system.get_file_info(path) then return false end
+    clear_journal(project_dir, id)
     local raw_path = Conversation.raw_responses_path(project_dir, id)
     if system.get_file_info(raw_path) then
       os.remove(raw_path)

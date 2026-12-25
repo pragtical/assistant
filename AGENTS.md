@@ -116,6 +116,20 @@ cutoff; later updates must not replace those retained messages. Legacy generated
 prompts may be migrated once only when their saved fragment hashes still match.
 
 Do not persist secrets or transient HTTP/process handles in saved sessions.
+Automatic persistence during active turns uses `Conversation:save_delta()`, which
+writes appended messages and metadata to a project-local pending journal under
+`.pragtical/assistant/sessions/<id>.pending/` instead of rewriting the full
+session file. Full `Conversation:save()` consolidates the journal on explicit
+saves, view/workspace shutdown, and when the pending journal becomes large. Do
+not reintroduce full session saves on each tool call/result or duplicate
+backend save-after-done calls.
+
+Rendered transcript updates must stay incremental for appended messages,
+streaming commits, and finalized activity; avoid `Conversation:to_markdown()` or
+full MarkdownView reparses on normal activity/tool events. Provider payload
+construction must avoid scanning every byte of clean large strings repeatedly:
+keep `sanitize_text` fast paths, sanitize provider payloads once per request,
+and encode JSON strings without pattern scans when escaping is unnecessary.
 Raw provider logs and live-test artifacts may contain prompts, paths, provider
 payloads, and generated code; treat them as local debug artifacts unless they
 have been reviewed and sanitized. Provider-specific authentication belongs in

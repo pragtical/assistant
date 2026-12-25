@@ -1480,7 +1480,8 @@ function AcpBackend:handle_update(agent, conversation, msg, state, callback)
     elseif kind == "session_title" or kind == "sessionTitle" or kind == "session_info_update" then
       if update.title ~= nil then
         conversation.title = update.title == json.null and "Assistant Session" or tostring(update.title)
-        conversation:save()
+        conversation:touch()
+        conversation:save_delta()
         emit_update(callback, state, state.response, { partial = true, event = "title_update" }, true)
       end
     elseif kind == "available_commands_update" or kind == "availableCommandsUpdate" then
@@ -1589,7 +1590,7 @@ function AcpBackend:watch_idle(agent, conversation)
           self:handle_update(agent, conversation, msg, state, self.on_event)
         end)
         flush_ui_update(self.on_event, state)
-        conversation:save()
+        conversation:save_delta()
       end
       transport:read_stderr(READ_SIZE)
       self:poll_terminals(agent, conversation)
@@ -1680,7 +1681,8 @@ function AcpBackend:query(agent, conversation, method, params, callback, options
           conversation.acp_session_id = conversation.acp_session_id or response.result.sessionId
           self.active_session_id = conversation.acp_session_id
           sync_current_config(agent, conversation, response.result.configOptions)
-          conversation:save()
+          conversation:touch()
+          conversation:save_delta()
         end
       end
     end
@@ -1733,7 +1735,7 @@ function AcpBackend:set_session_config(agent, conversation, id, value, callback)
     if ok then
       sync_current_config(agent, conversation, result.configOptions)
       conversation:touch()
-      conversation:save()
+      conversation:save_delta()
     end
     callback(ok, err)
   end, self.active and {} or { session = true })
@@ -1745,7 +1747,7 @@ function AcpBackend:restore_session(agent, conversation, callback)
       conversation:add("assistant", conversation.acp_replay_text, { autosave = false })
     end
     conversation.acp_replay_text = nil
-    if ok then conversation:save() end
+    if ok then conversation:save_delta() end
     callback(ok, err)
   end, { session = true, restore = true, event = function(_, _, response, meta)
     if meta and meta.event == "finalize_pending_assistant" then

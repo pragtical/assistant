@@ -323,6 +323,7 @@ function Agent:provider_messages_for_conversation(conversation)
   sanitize_provider_payload(messages)
   local instructions = self:get_mode_instructions(conversation)
   if not instructions or instructions == "" then return messages end
+  instructions = tool_context.sanitize_text(instructions)
   local result = {}
   local inserted = false
   for _, message in ipairs(messages) do
@@ -338,7 +339,6 @@ function Agent:provider_messages_for_conversation(conversation)
   if not inserted then
     table.insert(result, 1, { role = "system", content = instructions })
   end
-  sanitize_provider_payload(result)
   return result
 end
 

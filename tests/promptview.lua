@@ -1186,10 +1186,8 @@ test.describe("assistant prompt view", function()
     callback(true, nil, "hello **world**", { done = true })
 
     test.equal(partial_text, "hel")
-    test.equal(committed, nil)
-    test.equal(type(final_set_text), "string")
-    test.equal(final_set_text:find("## Assistant", 1, true) ~= nil, true)
-    test.equal(final_set_text:find("hello **world**", 1, true) ~= nil, true)
+    test.equal(committed, "hello **world**")
+    test.equal(final_set_text, nil)
     test.equal(view.pending_assistant, nil)
     test.equal(view.transcript_markdown_text:find("## Assistant", 1, true) ~= nil, true)
     test.equal(view.transcript_markdown_text:find("hello **world**", 1, true) ~= nil, true)
@@ -1248,6 +1246,11 @@ test.describe("assistant prompt view", function()
     local ready_callback
     view.transcript.when_ready = function(_, cb)
       ready_callback = cb
+    end
+    view.transcript.commit_partial_text = function(this, markdown)
+      this.text = (this.text or "") .. markdown
+      committed = true
+      this.layouting = true
     end
     view.transcript.set_text = function(this, markdown)
       this.text = markdown
@@ -2953,6 +2956,46 @@ test.describe("assistant prompt view", function()
     test.equal(view.conversation.messages[5].role, "tool_result")
     test.equal(view.conversation.messages[6].role, "assistant")
     test.equal(view.conversation.messages[6].message, "listed files")
+  end)
+
+  test.it("saves only incremental session data during a tool round", function()
+    local old_enter = RequestPanel.enter
+    RequestPanel.enter = function() end
+
+    local agent = Ollama()
+    local callback
+    local conversation = Conversation(agent, "/tmp")
+    local full_saves, delta_saves = 0, 0
+    conversation.save = function() full_saves = full_saves + 1; return true end
+    conversation.save_delta = function() delta_saves = delta_saves + 1; return true end
+    local view = PromptView({
+      agent = agent,
+      conversation = conversation,
+      backend = {
+        send = function(_, _, _, cb)
+          callback = cb
+        end,
+        resolve_tool_call = function() end
+      }
+    })
+
+    view.prompt_doc:insert(1, 1, "inspect")
+    view:submit()
+    callback(true, nil, "Let me inspect", { partial = true })
+    conversation:add("tool_call", "Tool: read", { autosave = false })
+    conversation:add("activity", "Inspecting project", { autosave = false })
+    callback(true, nil, nil, {
+      event = "tool_call_request",
+      request = { id = "call_1", title = "Approve tool", body = "Tool: read" }
+    })
+    conversation:add("tool_result", "Tool: read\nStatus: ok\nResult:\nx", { autosave = false })
+    callback(true, nil, nil, { event = "activity_update", partial = true })
+    callback(true, nil, "Done", { partial = true })
+    callback(true, nil, "Done", { done = true })
+
+    RequestPanel.enter = old_enter
+    test.equal(full_saves, 0)
+    test.equal(delta_saves, 1)
   end)
 
   test.it("starts a new assistant message after streamed tool results", function()
