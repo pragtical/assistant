@@ -49,6 +49,7 @@ if not ok_linewrapping then LineWrapping = nil end
 local PromptView = Widget:extend()
 
 local STREAMING_TRANSCRIPT_REFRESH_INTERVAL = 0.05
+local SCROLL_BOTTOM_TOLERANCE = 2
 local registered_agent_classes = {}
 local registered_backend_classes = {}
 
@@ -150,7 +151,7 @@ end
 local function view_is_at_bottom(view)
   local max_scroll = math.max(0, view:get_scrollable_size() - view.size.y)
   local y = view.scroll.to.y or view.scroll.y or 0
-  return max_scroll <= 0 or y >= max_scroll
+  return max_scroll <= 0 or y >= max_scroll - SCROLL_BOTTOM_TOLERANCE
 end
 
 ---Handle scroll view to bottom.
@@ -181,7 +182,7 @@ end
 local function scroll_target_is_at_bottom(view)
   local max_scroll = scroll_max(view)
   local y = view.scroll.to.y or view.scroll.y or 0
-  return max_scroll <= 0 or y >= max_scroll
+  return max_scroll <= 0 or y >= max_scroll - SCROLL_BOTTOM_TOLERANCE
 end
 
 local function restore_scroll_position(view, y)
@@ -236,6 +237,8 @@ function PromptView:scroll_streaming_transcript_to_bottom(already_deferred)
     return
   end
   self.streaming_transcript_last_scroll_y = scroll_view_to_bottom(self.transcript)
+  self.last_auto_transcript_scroll_target = self.streaming_transcript_last_scroll_y
+  self.last_auto_transcript_scroll_max = self.streaming_transcript_last_scroll_y
 end
 
 ---Scroll the transcript after any pending parse/layout work settles.
@@ -311,13 +314,27 @@ function PromptView:with_transcript_scroll_policy(callback, options)
   end
 
   options = options or {}
-  local was_at_bottom = view_is_at_bottom(transcript)
+  local max_scroll = scroll_max(transcript)
+  local current_y = current_scroll_y(transcript)
+  local at_bottom = max_scroll <= 0 or current_y >= max_scroll - SCROLL_BOTTOM_TOLERANCE
+  local last_max = self.last_auto_transcript_scroll_max
+  local max_changed = last_max and math.abs(max_scroll - last_max) > SCROLL_BOTTOM_TOLERANCE
+  if not at_bottom
+    and self.streaming_transcript_follow_bottom == true
+    and not self.streaming_transcript_manual_scroll
+    and self.streaming_transcript_last_scroll_y
+    and current_y < self.streaming_transcript_last_scroll_y - SCROLL_BOTTOM_TOLERANCE
+    and not max_changed
+  then
+    self.streaming_transcript_follow_bottom = false
+    self.streaming_transcript_manual_scroll = true
+  end
+  local was_at_bottom = at_bottom
     or (
       self.streaming_transcript_follow_bottom == true
       and not self.streaming_transcript_manual_scroll
-      and transcript.scroll.y == transcript.scroll.to.y
     )
-  local preserved_scroll_y = was_at_bottom and nil or current_scroll_y(transcript)
+  local preserved_scroll_y = was_at_bottom and nil or current_y
   local result = callback()
 
   if was_at_bottom then
@@ -332,6 +349,57 @@ function PromptView:with_transcript_scroll_policy(callback, options)
   end
 
   return was_at_bottom, result
+end
+
+---Return whether the rendered transcript is manually scrolled away from bottom.
+---@return boolean
+function PromptView:is_transcript_manually_scrolled()
+  return self.transcript_mode == "rendered"
+    and self.transcript ~= nil
+    and self.streaming_transcript_manual_scroll == true
+    and not view_is_at_bottom(self.transcript)
+end
+
+---Apply a deferred full transcript update once the user returns to the bottom.
+function PromptView:flush_deferred_transcript_update()
+  if not self.deferred_transcript_update then return end
+  if self.streaming_transcript_manual_scroll then return end
+  if self.transcript and not view_is_at_bottom(self.transcript) then return end
+  self.deferred_transcript_update = nil
+  self.transcript_snapshot = nil
+  self.force_transcript_set = true
+  self.pending_transcript_snapshot = nil
+  self:refresh()
+end
+
+---Keep the viewport at the end while follow mode is active.
+function PromptView:update_transcript_follow_state()
+  local transcript = self.transcript
+  if self.transcript_mode ~= "rendered" or not transcript then return end
+  local max_scroll = math.max(0, transcript:get_scrollable_size() - transcript.size.y)
+  local target = current_scroll_y(transcript)
+  if self.streaming_transcript_follow_bottom == true
+    and not self.streaming_transcript_manual_scroll
+    and not self.deferred_transcript_update
+  then
+    local last_target = self.last_auto_transcript_scroll_target
+    local last_max = self.last_auto_transcript_scroll_max
+    local max_changed = last_max and math.abs(max_scroll - last_max) > SCROLL_BOTTOM_TOLERANCE
+    if last_target
+      and target < last_target - SCROLL_BOTTOM_TOLERANCE
+      and target < max_scroll - SCROLL_BOTTOM_TOLERANCE
+      and not max_changed
+    then
+      self.streaming_transcript_follow_bottom = false
+      self.streaming_transcript_manual_scroll = true
+    else
+      transcript.scroll.to.y = max_scroll
+      transcript.scroll.y = max_scroll
+      self.streaming_transcript_last_scroll_y = max_scroll
+    end
+  end
+  self.last_auto_transcript_scroll_target = current_scroll_y(transcript)
+  self.last_auto_transcript_scroll_max = max_scroll
 end
 
 ---Handle widget width.
@@ -507,6 +575,9 @@ function PromptView:new(options)
   self.streaming_activity_partial_message = nil
   self.streaming_activity_base_markdown = nil
   self.streaming_activity_heading_committed = nil
+  self.deferred_transcript_update = nil
+  self.last_auto_transcript_scroll_target = nil
+  self.last_auto_transcript_scroll_max = nil
   self.focused_child = nil
   self.transcript_mode = "rendered"
   self.scroll_transcript_to_bottom_once = true
@@ -564,6 +635,22 @@ function PromptView:new(options)
     transcript.scroll.x = transcript.scroll.to.x
     transcript.scroll.y = transcript.scroll.to.y
     transcript:update_scrollbar()
+  end
+  -- Keep measured virtual blocks cached across appends. Clearing the cache
+  -- makes blocks above the viewport fall back to estimated heights and shifts
+  -- visible older content when new streamed or tool output is appended.
+  local transcript_invalidate_layout = self.transcript.invalidate_layout
+  if transcript_invalidate_layout then
+    self.transcript._virtual_cache_blocks = self.transcript.blocks
+    self.transcript.invalidate_layout = function(transcript)
+      local cache = transcript.virtual_block_cache
+      local same_blocks = transcript._virtual_cache_blocks == transcript.blocks
+      transcript_invalidate_layout(transcript)
+      if same_blocks and cache then
+        transcript.virtual_block_cache = cache
+      end
+      transcript._virtual_cache_blocks = transcript.blocks
+    end
   end
   self.raw_transcript_doc = Doc("Assistant Conversation.md", nil, true)
   set_doc_text(self.raw_transcript_doc, self.transcript_markdown_text)
@@ -1059,6 +1146,7 @@ function PromptView:update_transcript(markdown)
   local previous = self.transcript_markdown_text or ""
   if markdown == previous then
     self.force_transcript_set = nil
+    self.deferred_transcript_update = nil
     if self.pending_transcript_snapshot then
       self.transcript_snapshot = self.pending_transcript_snapshot
       self.pending_transcript_snapshot = nil
@@ -1069,6 +1157,15 @@ function PromptView:update_transcript(markdown)
   local appended = false
   local force_set = self.force_transcript_set
   self.force_transcript_set = nil
+  if force_set then
+    if self:is_transcript_manually_scrolled() then
+      self.force_transcript_set = true
+      self.pending_transcript_snapshot = nil
+      self.deferred_transcript_update = true
+      return
+    end
+    self.deferred_transcript_update = nil
+  end
   self:with_transcript_scroll_policy(function()
     if not force_set
       and self.transcript_mode == "rendered"
@@ -1255,7 +1352,9 @@ function PromptView:commit_streaming_activity_transcript()
   local index = find_message_index(self.conversation and self.conversation.messages, message)
   self.transcript_snapshot = index and self:make_transcript_snapshot(index) or nil
   self.pending_transcript_snapshot = nil
-  self.force_transcript_set = nil
+  if not self.deferred_transcript_update then
+    self.force_transcript_set = nil
+  end
   self.streaming_activity_partial_message = nil
   self.streaming_activity_base_markdown = nil
   self.streaming_activity_heading_committed = nil
@@ -1305,7 +1404,9 @@ function PromptView:commit_streaming_transcript(assistant_message)
   local index = find_message_index(self.conversation and self.conversation.messages, assistant_message)
   self.transcript_snapshot = index and self:make_transcript_snapshot(index) or nil
   self.pending_transcript_snapshot = nil
-  self.force_transcript_set = nil
+  if not self.deferred_transcript_update then
+    self.force_transcript_set = nil
+  end
   self.pending_streaming_transcript_text = nil
   self.streaming_transcript_follow_bottom = nil
   self.streaming_transcript_last_scroll_y = nil
@@ -1414,6 +1515,12 @@ end
 function PromptView:get_conversation_markdown()
   local conversation = self.conversation
   if not conversation then return "" end
+  if self.deferred_transcript_update then
+    self.force_transcript_set = true
+    local markdown = conversation:to_markdown()
+    self.pending_transcript_snapshot = self:make_transcript_snapshot()
+    return markdown
+  end
   local cached = self.transcript_markdown_text
   local snapshot = self.transcript_snapshot
   local messages = conversation.messages or {}
@@ -1506,7 +1613,11 @@ function PromptView:refresh()
   self:sync_child_view_titles()
   local transcript_view = self:get_transcript_view()
   local follow_bottom = view_is_at_bottom(transcript_view)
-  self:update_transcript(self:get_conversation_markdown())
+  local defer_update = self.deferred_transcript_update
+    and self:is_transcript_manually_scrolled()
+  if not defer_update then
+    self:update_transcript(self:get_conversation_markdown())
+  end
   if self.transcript_mode == "raw" then
     self:sync_raw_transcript()
   end
@@ -1753,6 +1864,10 @@ function PromptView:dispatch_prompt_turn(text)
   self:refresh()
   if self.transcript then
     self.streaming_transcript_follow_bottom = true
+    self.streaming_transcript_manual_scroll = nil
+    self.streaming_transcript_last_scroll_y = nil
+    self.last_auto_transcript_scroll_target = nil
+    self.last_auto_transcript_scroll_max = nil
     self:scroll_streaming_transcript_to_bottom_when_ready()
   end
 
@@ -2969,10 +3084,19 @@ function PromptView:update()
     end
   end
   self:get_transcript_view():update()
+  if self.transcript_mode == "rendered" and self.transcript
+    and self.streaming_transcript_manual_scroll
+    and view_is_at_bottom(self.transcript)
+  then
+    self.streaming_transcript_follow_bottom = true
+    self.streaming_transcript_manual_scroll = nil
+  end
   if self.scroll_transcript_to_bottom_once then
     scroll_view_to_bottom(self:get_transcript_view())
     self.scroll_transcript_to_bottom_once = false
   end
+  self:flush_deferred_transcript_update()
+  self:update_transcript_follow_state()
   self.prompt:update()
   self.mode_select:update()
 end
@@ -3075,6 +3199,7 @@ function PromptView:on_mouse_moved(x, y, dx, dy)
         self.streaming_transcript_follow_bottom = false
         self.streaming_transcript_manual_scroll = true
       end
+      self:flush_deferred_transcript_update()
     end
     return true
   end
@@ -3119,6 +3244,9 @@ function PromptView:on_mouse_wheel(y, x)
         self.streaming_transcript_follow_bottom = false
         self.streaming_transcript_manual_scroll = true
       end
+      if transcript_view == self.transcript then
+        self:flush_deferred_transcript_update()
+      end
     end
     if x and x ~= 0 then
       transcript_view.scroll.to.x = transcript_view.scroll.to.x + x * -config.mouse_wheel_scroll
@@ -3154,7 +3282,18 @@ end
 function PromptView:on_touch_moved(...)
   PromptView.super.on_touch_moved(self, ...)
   self.prompt:on_touch_moved(...)
-  self:get_transcript_view():on_touch_moved(...)
+  local transcript_view = self:get_transcript_view()
+  transcript_view:on_touch_moved(...)
+  if transcript_view == self.transcript then
+    if scroll_target_is_at_bottom(transcript_view) then
+      self.streaming_transcript_follow_bottom = true
+      self.streaming_transcript_manual_scroll = nil
+    else
+      self.streaming_transcript_follow_bottom = false
+      self.streaming_transcript_manual_scroll = true
+    end
+    self:flush_deferred_transcript_update()
+  end
 end
 
 PromptView.transcript_menu:register(

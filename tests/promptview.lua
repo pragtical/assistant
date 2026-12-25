@@ -785,6 +785,108 @@ test.describe("assistant prompt view", function()
     test.equal(view.transcript.scroll.to.y, 250)
   end)
 
+  test.it("keeps visible older content stable when appending to a virtualized transcript", function()
+    local agent = Ollama()
+    local conversation = Conversation(agent, "/tmp")
+    for i = 1, 200 do
+      local body = string.rep("Paragraph " .. i .. " with some words.\n", 3)
+      if i % 7 == 0 then
+        body = "```lua\n" .. string.rep("local value = " .. i .. "\n", 12) .. "```"
+      end
+      conversation:add("assistant", "Section " .. i .. "\n\n" .. body, { autosave = false })
+    end
+    local view = PromptView({ agent = agent, conversation = conversation })
+    conversation.save = function() return true end
+    view:set_position(0, 0)
+    view:set_size(800, 400)
+    view:update()
+    run_core_threads_until(function() return not view.transcript.parsing end)
+
+    local function first_command_signature(layout)
+      local command = layout.commands and layout.commands[1]
+      if not command then return nil end
+      local text = command.fragments and command.fragments[1]
+        and command.fragments[1].text or ""
+      return string.format("%s:%s:%s", tostring(command.type), tostring(command.y), tostring(text))
+    end
+
+    view.transcript.scroll.y = 0
+    view.transcript.scroll.to.y = 0
+    core.frame_start = core.frame_start + 1
+    view.transcript:ensure_layout()
+    view.transcript.scroll.y = 3000
+    view.transcript.scroll.to.y = 3000
+    view.streaming_transcript_manual_scroll = true
+    view.streaming_transcript_follow_bottom = false
+    for _ = 1, 4 do
+      core.frame_start = core.frame_start + 1
+      view.transcript:ensure_layout()
+    end
+    core.frame_start = core.frame_start + 1
+    local layout = view.transcript:ensure_layout()
+    local before_scroll = view.transcript.scroll.y
+    local before_start = layout.visible_start
+    local before_signature = first_command_signature(layout)
+
+    conversation:add("assistant", "New output while reading older content.", { autosave = false })
+    view:refresh()
+    core.frame_start = core.frame_start + 1
+    view:update()
+    layout = view.transcript:ensure_layout()
+
+    test.equal(view.transcript.scroll.y, before_scroll)
+    test.equal(view.transcript.scroll.to.y, before_scroll)
+    test.equal(layout.visible_start, before_start)
+    test.equal(first_command_signature(layout), before_signature)
+    view:try_close(function() end)
+  end)
+
+  test.it("keeps following new output after scrolling back to the end", function()
+    local agent = Ollama()
+    local callback
+    local view = PromptView({
+      agent = agent,
+      conversation = Conversation(agent, "/tmp"),
+      backend = {
+        send = function(_, _, _, cb)
+          callback = cb
+        end
+      }
+    })
+    view.transcript.size.y = 100
+    local height = 1000
+    view.transcript.get_scrollable_size = function()
+      return height
+    end
+
+    view.prompt_doc:insert(1, 1, "prompt")
+    view:submit()
+    callback(true, nil, "first.", { partial = true })
+
+    view.transcript.scroll.y = 200
+    view.transcript.scroll.to.y = 200
+    view.streaming_transcript_manual_scroll = true
+    view.streaming_transcript_follow_bottom = false
+    callback(true, nil, " second.", { partial = true })
+    test.equal(view.transcript.scroll.y, 200)
+
+    height = 1200
+    view.transcript.scroll.to.y = 1100
+    view.streaming_transcript_follow_bottom = true
+    view.streaming_transcript_manual_scroll = nil
+    height = 1400
+    callback(true, nil, " third.", { partial = true })
+    run_core_threads_until(function()
+      return view.transcript.scroll.y == 1300
+    end)
+
+    test.equal(view.streaming_transcript_follow_bottom, true)
+    test.equal(view.streaming_transcript_manual_scroll, nil)
+    test.equal(view.transcript.scroll.y, 1300)
+    test.equal(view.transcript.scroll.to.y, 1300)
+    view:try_close(function() end)
+  end)
+
   test.it("does not rebuild full transcript markdown for appended messages", function()
     local agent = Ollama()
     local conversation = Conversation(agent, "/tmp")
@@ -1495,6 +1597,51 @@ test.describe("assistant prompt view", function()
     test.equal(type(set_text), "string")
     test.equal(set_text:find("The directory is empty.", 1, true) ~= nil, true)
     test.equal(view.transcript_markdown_text:find("The directory is empty.", 1, true) ~= nil, true)
+  end)
+
+  test.it("defers full transcript rebuilds while manually scrolled up", function()
+    local agent = Ollama()
+    local conversation = Conversation(agent, "/tmp")
+    local activity = conversation:add("activity", "Reasoning\n\nThe", { autosave = false })
+    local view = PromptView({
+      agent = agent,
+      conversation = conversation
+    })
+    view:refresh()
+    view.transcript.size.y = 100
+    view.transcript.get_scrollable_size = function()
+      return 1000
+    end
+    view.transcript.scroll.y = 200
+    view.transcript.scroll.to.y = 200
+    view.streaming_transcript_manual_scroll = true
+    view.streaming_transcript_follow_bottom = false
+
+    local set_text_calls = 0
+    local original_set_text = view.transcript.set_text
+    view.transcript.set_text = function(this, text)
+      set_text_calls = set_text_calls + 1
+      return original_set_text(this, text)
+    end
+
+    activity.message = "Reasoning\n\nThe directory is empty."
+    conversation:touch()
+    view:refresh()
+
+    test.equal(set_text_calls, 0)
+    test.equal(view.deferred_transcript_update, true)
+    test.equal(view.transcript.scroll.y, 200)
+    test.equal(view.transcript_markdown_text:find("The directory is empty.", 1, true), nil)
+
+    view.transcript.scroll.to.y = 900
+    view.streaming_transcript_follow_bottom = true
+    view.streaming_transcript_manual_scroll = nil
+    view:flush_deferred_transcript_update()
+
+    test.equal(view.deferred_transcript_update, nil)
+    test.equal(set_text_calls, 1)
+    test.equal(view.transcript_markdown_text:find("The directory is empty.", 1, true) ~= nil, true)
+    view:try_close(function() end)
   end)
 
   test.it("does not update hidden rendered markdown while raw markdown is visible", function()
