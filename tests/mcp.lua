@@ -450,6 +450,33 @@ test.describe("MCP client", function()
     transport:close()
   end)
 
+  test.it("detaches closed clients from retained transport callbacks and request timers", function()
+    local receive, failure, timer, handle
+    local calls = 0
+    core.add_thread = function(fn) timer = fn end
+    local function open_and_close()
+      local client = assert(Client.new({}, function(_, on_message, on_error)
+        receive, failure = on_message, on_error
+        return { send = function() return true end, close = function() end }
+      end))
+      handle = client:request("tools/call", {}, function(_, err)
+        test.ok(err)
+        calls = calls + 1
+      end)
+      client:close()
+      return setmetatable({ client }, { __mode = "v" })
+    end
+    local weak = open_and_close()
+    collectgarbage("collect")
+    collectgarbage("collect")
+    test.equal(weak[1], nil)
+    receive({ jsonrpc = "2.0", id = 1, result = {} })
+    failure("late error")
+    handle.cancel()
+    timer()
+    test.equal(calls, 1)
+  end)
+
   test.it("closes pending calls and drops runtime credentials", function(ctx)
     ctx.client = Client.new({ transport = "stdio", env = { KEY = "synthetic-secret" } }, factory(function() end))
     local done = false
