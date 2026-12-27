@@ -832,7 +832,6 @@ test.describe("assistant agent", function()
     test.equal(agent.capabilities.stream_responses, true)
     test.equal(agent.capabilities.tool_calling, true)
     test.equal(agent.capabilities.local_compact, true)
-    test.equal(agent.capabilities.keep_reasoning_content, false)
     test.equal(agent.capabilities.require_assistant_reasoning_content, true)
     test.equal(headers["Content-Type"], "application/json")
   end)
@@ -843,25 +842,20 @@ test.describe("assistant agent", function()
 
   test.it("uses default deepseek openai reasoning unless explicitly configured", function()
     local old_reasoning_effort = config.plugins.assistant.reasoning_effort
-    local old_persist_reasoning_content = config.plugins.assistant.persist_reasoning_content
     config.plugins.assistant.reasoning_effort = "high"
-    config.plugins.assistant.persist_reasoning_content = false
 
     local agent = DeepSeek()
     local conversation = Conversation(agent, "/tmp")
     conversation:add("user", "hello", { autosave = false })
     local payload = agent:build_payload(conversation)
     local title_payload = agent:build_title_payload("hello")
-    local persist = agent:should_persist_reasoning_content()
 
     config.plugins.assistant.reasoning_effort = old_reasoning_effort
-    config.plugins.assistant.persist_reasoning_content = old_persist_reasoning_content
 
     test.equal(payload.reasoning_effort, "low")
     test.equal(title_payload.reasoning_effort, "none")
     test.equal(title_payload.thinking.type, "disabled")
     test.equal(title_payload.max_tokens, 256)
-    test.equal(persist, true)
   end)
 
   test.it("builds deepseek openai payloads with explicit reasoning effort", function()
@@ -871,23 +865,15 @@ test.describe("assistant agent", function()
     local payload = agent:build_payload(conversation)
 
     test.equal(payload.reasoning_effort, "low")
-    test.equal(agent:should_persist_reasoning_content(), true)
   end)
 
   test.it("falls back to default deepseek openai reasoning when effort is none", function()
-    local old_persist_reasoning_content = config.plugins.assistant.persist_reasoning_content
-    config.plugins.assistant.persist_reasoning_content = false
-
     local agent = DeepSeek({ reasoning_effort = "none" })
     local conversation = Conversation(agent, "/tmp")
     conversation:add("user", "hello", { autosave = false })
     local payload = agent:build_payload(conversation)
-    local persist = agent:should_persist_reasoning_content()
-
-    config.plugins.assistant.persist_reasoning_content = old_persist_reasoning_content
 
     test.equal(payload.reasoning_effort, "low")
-    test.equal(persist, true)
   end)
 
   test.it("supports deepseek openai max reasoning efforts", function()
@@ -969,18 +955,6 @@ test.describe("assistant agent", function()
     test.same(schema.properties.nested.required, { "name", "note" })
     test.equal(schema.properties.nested.additionalProperties, false)
     test.same(schema.properties.nested.properties.note.type, "string")
-  end)
-
-  test.it("forces deepseek openai reasoning persistence from config", function()
-    local old_persist_reasoning_content = config.plugins.assistant.persist_reasoning_content
-    config.plugins.assistant.persist_reasoning_content = true
-
-    local agent = DeepSeek({ reasoning_effort = "none" })
-    local persist = agent:should_persist_reasoning_content()
-
-    config.plugins.assistant.persist_reasoning_content = old_persist_reasoning_content
-
-    test.equal(persist, true)
   end)
 
   test.it("configures deepseek anthropic defaults", function()

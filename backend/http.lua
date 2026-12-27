@@ -460,19 +460,11 @@ end
 ---@return boolean enabled
 local function reasoning_activity_messages_enabled()
   local conf = config.plugins and config.plugins.assistant or {}
-  return conf.reasoning_activity_messages ~= false
-end
-
----Return whether reasoning_content should be stored for this agent.
-local function should_persist_reasoning_content(agent)
-  return agent
-    and agent.should_persist_reasoning_content
-    and agent:should_persist_reasoning_content()
+  return conf.reasoning_activity_messages == true
 end
 
 ---Attach provider reasoning_content to the first tool call in an assistant call group.
-local function attach_reasoning_content_to_calls(agent, calls, reasoning)
-  if not should_persist_reasoning_content(agent) then return end
+local function attach_reasoning_content_to_calls(calls, reasoning)
   if type(reasoning) ~= "string" or reasoning == "" then return end
   if type(calls) ~= "table" or type(calls[1]) ~= "table" then return end
   calls[1]._assistant_provider_reasoning_content = reasoning
@@ -1902,6 +1894,7 @@ function HttpBackend:send(agent, conversation, callback)
             and contains_completed_plan(final_text)
           local final_should_auto_implement = final_is_completed_plan
             and not calls_include_tool(agent, text_tool_calls, "implement_plan")
+          local reasoning_content = reasoning_text ~= "" and reasoning_text or nil
           if stream_error then
             conversation:append_raw_response("http-stream-error", stream_error)
             fail(request_error("Chat request", agent, info, stream_error, err), info, stream_error)
@@ -1909,43 +1902,32 @@ function HttpBackend:send(agent, conversation, callback)
             local calls = finalize_stream_tool_calls(streamed_tool_calls)
             if calls_include_tool(agent, calls, "implement_plan") then
               chunks = {}
-              attach_reasoning_content_to_calls(agent, calls, reasoning_text)
+              attach_reasoning_content_to_calls(calls, reasoning_content)
               request_tool_approval(calls, round or 0, true)
             else
               finish(final_text, info, usage, {
-                provider_reasoning_content = should_persist_reasoning_content(agent)
-                  and reasoning_text ~= ""
-                  and reasoning_text
-                  or nil,
+                provider_reasoning_content = reasoning_content,
                 auto_implement_plan = true
               })
             end
           elseif has_streamed_tool_calls and not plan_completed then
             chunks = {}
             local calls = finalize_stream_tool_calls(streamed_tool_calls)
-            attach_reasoning_content_to_calls(agent, calls, reasoning_text)
+            attach_reasoning_content_to_calls(calls, reasoning_content)
             request_tool_approval(calls, round or 0, true)
           elseif text_tool_calls and #text_tool_calls > 0 and not final_should_auto_implement then
             chunks = {}
             partial_text = ""
-            attach_reasoning_content_to_calls(agent, text_tool_calls, reasoning_text)
+            attach_reasoning_content_to_calls(text_tool_calls, reasoning_content)
             request_tool_approval(text_tool_calls, round or 0, true)
           elseif final_should_auto_implement or (plan_stream_state and plan_completed and final_text and final_text ~= "") then
             finish(final_text, info, usage, {
-              provider_reasoning_content = should_persist_reasoning_content(agent)
-                and reasoning_text ~= ""
-                and reasoning_text
-                or nil,
+              provider_reasoning_content = reasoning_content,
               auto_implement_plan = final_should_auto_implement
             })
           else
             emit_partial(true)
-            finish(final_text, info, usage, {
-              provider_reasoning_content = should_persist_reasoning_content(agent)
-                and reasoning_text ~= ""
-                and reasoning_text
-                or nil
-            })
+            finish(final_text, info, usage, { provider_reasoning_content = reasoning_content })
           end
         else
           flush_raw_stream_events(true)
@@ -2003,13 +1985,10 @@ function HttpBackend:send(agent, conversation, callback)
           conversation:append_raw_response("http-response", result)
           local tool_calls = tools_available and parse_tools and agent:parse_tool_calls(result) or {}
           local response_text = agent:parse_response(result)
-          local reasoning_text = agent.parse_reasoning_content
+          local reasoning_content = agent.parse_reasoning_content
             and agent:parse_reasoning_content(result)
             or nil
-          local reasoning_content = should_persist_reasoning_content(agent)
-            and reasoning_text
-            or nil
-          emit_response_reasoning(reasoning_text, round)
+          emit_response_reasoning(reasoning_content, round)
           local parsed_usage = agent:parse_usage(result)
           if parsed_usage and conversation.set_usage then
             conversation:set_usage(parsed_usage)
@@ -2018,7 +1997,7 @@ function HttpBackend:send(agent, conversation, callback)
             and contains_completed_plan(response_text)
           if tool_calls and #tool_calls > 0 and response_is_completed_plan then
             if calls_include_tool(agent, tool_calls, "implement_plan") then
-              attach_reasoning_content_to_calls(agent, tool_calls, reasoning_content)
+              attach_reasoning_content_to_calls(tool_calls, reasoning_content)
               request_tool_approval(tool_calls, round, false)
             else
               finish(response_text, info, parsed_usage, {
@@ -2027,7 +2006,7 @@ function HttpBackend:send(agent, conversation, callback)
               })
             end
           elseif tool_calls and #tool_calls > 0 then
-            attach_reasoning_content_to_calls(agent, tool_calls, reasoning_content)
+            attach_reasoning_content_to_calls(tool_calls, reasoning_content)
             request_tool_approval(tool_calls, round, false)
           else
             finish(response_text, info, parsed_usage, {

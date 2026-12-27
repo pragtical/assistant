@@ -1047,7 +1047,7 @@ local function apply_message(agent, conversation, msg, state, callback)
     upsert_activity(conversation, "Turn changes\n\n" .. fenced(params.diff or "", "diff", 16000), "turn-diff:" .. tostring(params.turnId))
     emit_update(callback, state, state.response, { event = "activity_update", partial = true, force_transcript = true }, true)
   elseif msg.method == "item/reasoning/summaryTextDelta" then
-    if config.plugins.assistant.reasoning_activity_messages ~= false then
+    if config.plugins.assistant.reasoning_activity_messages == true then
       state.reasoning_summaries = state.reasoning_summaries or {}
       local key = tostring(params.itemId) .. ":" .. tostring(params.summaryIndex or 0)
       local text = (state.reasoning_summaries[key] or "") .. (params.delta or "")

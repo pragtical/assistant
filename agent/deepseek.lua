@@ -1,5 +1,4 @@
 local common = require "core.common"
-local config = require "core.config"
 local Agent = require "plugins.assistant.agent"
 
 ---DeepSeek OpenAI-compatible chat agent.
@@ -104,7 +103,6 @@ function DeepSeek:new(options)
     tool_calling = true,
     local_compact = true,
     vision = false,
-    keep_reasoning_content = false,
     require_assistant_reasoning_content = true
   }, options.capabilities)
   self.super.new(self, options)
@@ -180,14 +178,6 @@ function DeepSeek:build_title_payload(prompt)
   payload.reasoning_effort = "none"
   payload.max_tokens = 256
   return payload
-end
-
----Return whether provider reasoning_content should be persisted and replayed.
----@return boolean
-function DeepSeek:should_persist_reasoning_content()
-  local conf = config.plugins and config.plugins.assistant or {}
-  return conf.persist_reasoning_content == true
-    or self:configured_deepseek_reasoning_effort() ~= nil
 end
 
 return DeepSeek

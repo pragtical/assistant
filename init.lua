@@ -67,8 +67,7 @@ config.plugins.assistant = common.merge({
   log_raw_messages = true,
   verbose_tool_calling = false,
   verbose_activity = false,
-  reasoning_activity_messages = true,
-  persist_reasoning_content = true,
+  reasoning_activity_messages = false,
   raw_markdown_line_wrapping = true,
   generate_conversation_titles = true,
   stream = true,
@@ -256,14 +255,7 @@ config.plugins.assistant = common.merge({
       description = "Show streamed reasoning and thought text as activity messages in conversation transcripts.",
       path = "reasoning_activity_messages",
       type = "toggle",
-      default = true
-    },
-    {
-      label = "Persist Reasoning Content",
-      description = "Persist and resend provider reasoning_content for HTTP/OpenAI-compatible chat agents.",
-      path = "persist_reasoning_content",
-      type = "toggle",
-      default = true
+      default = false
     },
     {
       label = "Raw Markdown Line Wrapping",

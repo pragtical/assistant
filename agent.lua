@@ -94,7 +94,6 @@ function Agent:new(options)
     keep_alive = false,
     local_compact = false,
     vision = false,
-    keep_reasoning_content = false,
     require_assistant_reasoning_content = false
   }, options.capabilities or {})
   self.collaboration_modes = options.collaboration_modes
@@ -304,13 +303,7 @@ function Agent:provider_messages_for_conversation(conversation)
       end
     end
   end
-  if not self:should_persist_reasoning_content() then
-    for _, message in ipairs(messages) do
-      if type(message) == "table" then
-        message.reasoning_content = nil
-      end
-    end
-  elseif self:should_require_assistant_reasoning_content() then
+  if self:should_require_assistant_reasoning_content() then
     for _, message in ipairs(messages) do
       if type(message) == "table"
         and message.role == "assistant"
@@ -743,14 +736,6 @@ end
 ---@return string|nil
 function Agent:display_reasoning_effort()
   return self:configured_reasoning_effort()
-end
-
----Return whether provider reasoning_content should be persisted and replayed.
----@return boolean
-function Agent:should_persist_reasoning_content()
-  local conf = config.plugins and config.plugins.assistant or {}
-  return conf.persist_reasoning_content == true
-    or self:has_capability("keep_reasoning_content")
 end
 
 ---Return whether replayed assistant chat messages need reasoning_content.
@@ -1260,10 +1245,7 @@ function Agent:tool_call_provider_message(calls, index)
   local reasoning = calls
     and calls[1]
     and calls[1]._assistant_provider_reasoning_content
-  if type(reasoning) == "string"
-    and reasoning ~= ""
-    and self:should_persist_reasoning_content()
-  then
+  if type(reasoning) == "string" and reasoning ~= "" then
     message.reasoning_content = reasoning
   end
   return message

@@ -32,7 +32,7 @@ function Kimi:new(options)
   options.capabilities = common.merge({
     reports_usage = true, collaboration_modes = true, stream_responses = true,
     tool_calling = true, local_compact = true, vision = true,
-    keep_reasoning_content = true, require_assistant_reasoning_content = true
+    require_assistant_reasoning_content = true
   }, options.capabilities)
   self.super.new(self, options)
 end
@@ -108,11 +108,6 @@ end
 
 function Kimi:build_title_payload(prompt)
   return self:prepare_payload(Kimi.super.build_title_payload(self, prompt), true)
-end
-
----Preserved Thinking requires reasoning alongside assistant text and tool calls.
-function Kimi:should_persist_reasoning_content()
-  return true
 end
 
 return Kimi

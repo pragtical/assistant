@@ -100,7 +100,9 @@ The plugin is configured through `config.plugins.assistant`. Common options:
 - `send_max_tokens`, `send_max_tokens_amount`: output limits
 - `auto_compact`: conversation checkpoint compaction
 - `verbose_tool_calling`, `verbose_activity`: detailed transcript output
-- `reasoning_activity_messages`: show reasoning activity when available
+- `reasoning_activity_messages`: show reasoning activity when available (off by default).
+  This controls display only. Chat providers' `reasoning_content` is saved
+  and replayed with the corresponding assistant messages and tool calls.
 - `generate_conversation_titles`: automatic conversation titles
 - `confirm_writes`, `allow_any_read_path`: tool permissions
 - `web_search_url`, `web_search_query_param`, `web_timeout_ms`,

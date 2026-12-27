@@ -62,7 +62,7 @@ end
 ---@return boolean enabled
 local function reasoning_activity_messages_enabled()
   local conf = config.plugins and config.plugins.assistant or {}
-  return conf.reasoning_activity_messages ~= false
+  return conf.reasoning_activity_messages == true
 end
 
 ---Append raw message.

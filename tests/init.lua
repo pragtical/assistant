@@ -175,6 +175,12 @@ test.describe("assistant plugin init", function()
     test.equal(found_external, true)
   end)
 
+  test.it("keeps reasoning activity messages off by default", function()
+    local option = find_option(config.plugins.assistant.config_spec, "Reasoning Activity Messages")
+    test.equal(option.default, false)
+    test.equal(config.plugins.assistant.reasoning_activity_messages, false)
+  end)
+
   test.it("exposes HTTP web settings without browser setup controls", function()
     local streaming = find_option(config.plugins.assistant.config_spec, "Stream Responses")
     test.not_nil(streaming)

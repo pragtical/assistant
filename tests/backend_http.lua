@@ -21,7 +21,6 @@ test.describe("assistant http backend", function()
   local old_verbose_tool_calling
   local old_verbose_activity
   local old_reasoning_activity_messages
-  local old_persist_reasoning_content
 
   test.before_each(function()
     old_allow_any_read_path = config.plugins.assistant.allow_any_read_path
@@ -31,7 +30,6 @@ test.describe("assistant http backend", function()
     old_verbose_tool_calling = config.plugins.assistant.verbose_tool_calling
     old_verbose_activity = config.plugins.assistant.verbose_activity
     old_reasoning_activity_messages = config.plugins.assistant.reasoning_activity_messages
-    old_persist_reasoning_content = config.plugins.assistant.persist_reasoning_content
     config.plugins.assistant.allow_any_read_path = false
     config.plugins.assistant.log_raw_messages = true
     config.plugins.assistant.request_timeout_ms = 300000
@@ -39,7 +37,6 @@ test.describe("assistant http backend", function()
     config.plugins.assistant.verbose_tool_calling = false
     config.plugins.assistant.verbose_activity = false
     config.plugins.assistant.reasoning_activity_messages = true
-    config.plugins.assistant.persist_reasoning_content = false
   end)
 
   test.after_each(function()
@@ -50,7 +47,6 @@ test.describe("assistant http backend", function()
     config.plugins.assistant.verbose_tool_calling = old_verbose_tool_calling
     config.plugins.assistant.verbose_activity = old_verbose_activity
     config.plugins.assistant.reasoning_activity_messages = old_reasoning_activity_messages
-    config.plugins.assistant.persist_reasoning_content = old_persist_reasoning_content
   end)
 
   local function run_background_threads_immediately()
@@ -115,14 +111,15 @@ test.describe("assistant http backend", function()
     local agent = Ollama({ stream = false })
     local conversation = Conversation(agent, "project")
     local backend = HttpBackend()
-    local response
+    local response, reasoning
 
     backend:send(agent, conversation, function(ok, _, text, meta)
-      if ok and meta and meta.done then response = text end
+      if ok and meta and meta.done then response, reasoning = text, meta.provider_reasoning_content end
     end)
 
     http.post = old_post
     test.equal(response, "final answer")
+    test.equal(reasoning, "first inspect, then decide")
 
     local reasoning_shown = false
     for _, message in ipairs(conversation.messages or {}) do
@@ -732,30 +729,8 @@ test.describe("assistant http backend", function()
     test.equal(assistant_message.reasoning_content, "")
   end)
 
-  test.it("does not replay stored reasoning_content for agents without opt-in", function()
-    local agent = Ollama()
-    local conversation = Conversation(agent, "project")
-    conversation:add("assistant", "answer", {
-      autosave = false,
-      meta = {
-        provider_reasoning_content = "private chain"
-      }
-    })
-
-    local payload = agent:build_payload(conversation)
-    local assistant_message
-    for _, message in ipairs(payload.messages or {}) do
-      if message.role == "assistant" and message.content == "answer" then
-        assistant_message = message
-      end
-    end
-
-    test.not_nil(assistant_message)
-    test.equal(assistant_message.reasoning_content, nil)
-  end)
-
-  test.it("persist_reasoning_content forces replay for agents without opt-in", function()
-    config.plugins.assistant.persist_reasoning_content = true
+  test.it("replays stored reasoning_content even when reasoning activity is hidden", function()
+    config.plugins.assistant.reasoning_activity_messages = false
     local agent = Ollama()
     local conversation = Conversation(agent, "project")
     conversation:add("assistant", "answer", {
@@ -778,7 +753,6 @@ test.describe("assistant http backend", function()
   end)
 
   test.it("adds empty reasoning_content for OpenAI-compatible chat agents with provider requirement", function()
-    config.plugins.assistant.persist_reasoning_content = true
     local agent = Ollama()
     local conversation = Conversation(agent, "project")
     conversation:add("assistant", "answer", { autosave = false })
@@ -796,7 +770,6 @@ test.describe("assistant http backend", function()
   end)
 
   test.it("does not add empty reasoning_content for agents without provider requirement", function()
-    config.plugins.assistant.persist_reasoning_content = true
     local agent = Agent()
     local conversation = Conversation(agent, "project")
     conversation:add("assistant", "answer", { autosave = false })
@@ -924,7 +897,7 @@ test.describe("assistant http backend", function()
     local agent = Ollama({ stream = true })
     local conversation = Conversation(agent, "project")
     local backend = HttpBackend()
-    local response
+    local response, reasoning
     local statuses = {}
     local original_set_status = conversation.set_status
     conversation.set_status = function(this, status, options)
@@ -933,7 +906,7 @@ test.describe("assistant http backend", function()
     end
 
     backend:send(agent, conversation, function(ok, _, text, meta)
-      if ok and meta and meta.done then response = text end
+      if ok and meta and meta.done then response, reasoning = text, meta.provider_reasoning_content end
     end)
 
     http.request = old_request
@@ -944,6 +917,7 @@ test.describe("assistant http backend", function()
       end
     end
     test.equal(response, "answer")
+    test.equal(reasoning, "Thinking")
     test.equal(found_reasoning, false)
     test.equal(table.concat(statuses, ","):find("reasoning", 1, true) ~= nil, true)
   end)
@@ -1232,6 +1206,7 @@ test.describe("assistant http backend", function()
   end)
 
   test.it("executes approved chat-completions tool calls before final response", function()
+    config.plugins.assistant.reasoning_activity_messages = false
     local restore_background_threads = run_background_threads_immediately()
     local old_post = http.post
     local calls = 0
@@ -1245,6 +1220,7 @@ test.describe("assistant http backend", function()
             {
               message = {
                 content = "",
+                reasoning_content = "Inspect the README",
                 tool_calls = {
                   {
                     id = "call_1",
@@ -1305,6 +1281,7 @@ test.describe("assistant http backend", function()
     test.equal(status_after_tool, "working")
     test.equal(response, "done")
     test.equal(second_body.stream, false)
+    test.equal(second_body.messages[#second_body.messages - 1].reasoning_content, "Inspect the README")
     test.equal(second_body.messages[#second_body.messages].role, "tool")
     test.equal(second_body.messages[#second_body.messages].content:find("Use this result to answer", 1, true), nil)
     test.equal(conversation.messages[#conversation.messages].role, "tool_result")
@@ -1995,6 +1972,7 @@ test.describe("assistant http backend", function()
   end)
 
   test.it("streams chat-completions tool calls before final response", function()
+    config.plugins.assistant.reasoning_activity_messages = false
     local restore_background_threads = run_background_threads_immediately()
     local old_request = http.request
     local calls = 0
@@ -2009,6 +1987,8 @@ test.describe("assistant http backend", function()
       if calls == 1 then
         first_body = json.decode(options.body)
         options.on_header({ status = 200 })
+        options.on_chunk(event({ choices = { { delta = { reasoning_content = "Inspect " } } } }))
+        options.on_chunk(event({ choices = { { delta = { reasoning_content = "the README" } } } }))
         options.on_chunk(event({
           choices = {
             {
@@ -2111,6 +2091,7 @@ test.describe("assistant http backend", function()
     test.equal(response, "done")
     test.equal(first_body.stream, true)
     test.equal(second_body.stream, true)
+    test.equal(second_body.messages[#second_body.messages - 1].reasoning_content, "Inspect the README")
     test.equal(second_body.messages[#second_body.messages - 1].tool_calls[1]["function"].name, "read")
     test.equal(second_body.messages[#second_body.messages].role, "tool")
   end)
