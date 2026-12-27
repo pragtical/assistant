@@ -111,18 +111,103 @@ test.describe("assistant conversation", function()
     if not ok then error(err) end
   end)
 
+  test.it("returns the storage error when a saved session cannot be read", function()
+    mkdirp(Conversation.sessions_dir(root))
+    write(Conversation.session_path(root, "broken"), 'return "unterminated')
+    local conversation, err = Conversation.load("broken", root)
+    test.equal(conversation, nil)
+    test.equal(err, "unterminated storage string")
+  end)
+
   test.it("restores sessions larger than 16 MB without truncation", function()
     local conversation = Conversation(Ollama(), root)
     local text = string.rep("x", 17 * 1024 * 1024) .. "END_OF_LARGE_SESSION"
     conversation:add("assistant", text, { autosave = false })
     test.equal(conversation:save(), true)
-    test.ok(system.get_file_info(Conversation.session_path(root, conversation.id)).size > 16 * 1024 * 1024)
+    test.ok(system.get_file_info(Conversation.session_path(root, conversation.id)).size < 1024 * 1024)
     local loaded = Conversation.load(conversation.id, root)
     test.not_nil(loaded)
     test.equal(loaded.messages[#loaded.messages].message, text)
-    -- Index rebuilds must also be able to read the full session.
+    -- Index rebuilds only need the manifest.
     storage.clear("assistant", Conversation.CONVERSATIONS_INDEX, root .. PATHSEP .. ".pragtical")
     test.equal(Conversation.list(root)[1].id, conversation.id)
+  end)
+
+  local function segmented()
+    local c = Conversation(Ollama(), root)
+    for i = 1, 600 do
+      c:add("assistant", "message " .. i, { autosave = false, meta = { nested = { value = i } } })
+    end
+    test.ok(c:save())
+    return c, Conversation.sessions_dir(root), c.id .. ".history"
+  end
+
+  test.it("reuses unchanged segments, consolidates edits and deletes the history", function()
+    local c, sessions, module = segmented()
+    local first = storage.load("sessions", c.id .. ".lua", Conversation.assistant_dir(root))
+    test.equal(first.messages, nil)
+    test.equal(first.history.count, #c.messages)
+    test.equal(#first.history.segments, 3)
+    local loaded = assert(Conversation.load(c.id, root))
+    loaded.messages[50].message = "journal edit"
+    loaded:touch(loaded.messages[50])
+    loaded:add("user", "new request", { autosave = false })
+    loaded.title = "updated in journal"
+    test.ok(loaded:save_delta())
+    storage.clear("assistant", Conversation.CONVERSATIONS_INDEX, root .. PATHSEP .. ".pragtical")
+    test.equal(Conversation.list(root)[1].title, loaded.title)
+    loaded = assert(Conversation.load(c.id, root))
+    test.equal(loaded.messages[50].message, "journal edit")
+    test.equal(loaded:last().message, "new request")
+    loaded.messages[550].meta.nested.value = 999
+    test.ok(loaded:save())
+    local second = storage.load("sessions", c.id .. ".lua", Conversation.assistant_dir(root))
+    test.ok(second.history.segments[1] ~= first.history.segments[1])
+    test.equal(second.history.segments[2], first.history.segments[2])
+    test.equal(#storage.keys(module, sessions), 3)
+    local saved = assert(Conversation.load(c.id, root))
+    test.equal(saved.messages[50].message, "journal edit")
+    test.equal(saved.messages[550].meta.nested.value, 999)
+    test.equal(saved:last().message, "new request")
+    test.ok(Conversation.delete(c.id, root))
+    test.equal(system.get_file_info(sessions .. PATHSEP .. module), nil)
+  end)
+
+  test.it("does not publish partial segments or silently load missing history", function()
+    local c, sessions, module = segmented()
+    c.messages[10].message = "uncommitted"
+    c.messages[300].message = "uncommitted"
+    local save = storage.save
+    storage.save = function(name, key, ...)
+      if name == module and key:match("^000002%-") then return false end
+      return save(name, key, ...)
+    end
+    local ok = c:save()
+    storage.save = save
+    test.equal(ok, false)
+    local restored = assert(Conversation.load(c.id, root))
+    test.ok(restored.messages[10].message ~= "uncommitted")
+    test.ok(c:save())
+    test.equal(#storage.keys(module, sessions), 3)
+    storage.clear(module, c._history[2].key, sessions)
+    local broken, reason = Conversation.load(c.id, root)
+    test.equal(broken, nil)
+    test.equal(reason, "missing or invalid history segment 2")
+  end)
+
+  test.it("splits structurally dense messages before hitting the storage token limit", function()
+    local c = Conversation(Ollama(), root)
+    test.ok(c:save())
+    local items = {}
+    for i = 1, 1000 do items[i] = "value" end
+    for i = 1, 180 do
+      c:add("assistant", tostring(i), { autosave = false, meta = { items = items } })
+    end
+    test.ok(c:save_delta())
+    test.ok(#c._history > 1)
+    local loaded = assert(Conversation.load(c.id, root))
+    test.equal(#loaded.messages, #c.messages)
+    test.equal(loaded:last().meta.items[1000], "value")
   end)
 
   test.it("updates memory content without changing its id", function()

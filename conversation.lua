@@ -3,6 +3,7 @@ local common = require "core.common"
 local config = require "core.config"
 local storage = require "core.storage"
 local Journal = require "plugins.assistant.session_journal"
+local History = require "plugins.assistant.session_history"
 local jsonutil = require "plugins.assistant.jsonutil"
 local permission = require "plugins.assistant.permission"
 local Tool = require "plugins.assistant.tool"
@@ -102,9 +103,10 @@ end
 ---Load structured state through the editor's data-only project storage.
 ---@param path string
 ---@return table|nil value
+---@return string? error
 local function load_table(path)
-  local value = storage.load(storage_location(path))
-  if type(value) ~= "table" then return nil end
+  local value, err = storage.load(storage_location(path))
+  if type(value) ~= "table" then return nil, err end
   return value
 end
 
@@ -391,6 +393,10 @@ end
 ---@return string
 function Conversation.session_path(project_dir, id)
   return Conversation.sessions_dir(project_dir) .. PATHSEP .. assert(sanitize_id(id), "invalid session id") .. ".lua"
+end
+
+local function history_module(id)
+  return assert(sanitize_id(id), "invalid session id") .. ".history"
 end
 
 ---Directory for pending incremental session data.
@@ -1663,7 +1669,30 @@ local function persist(self, full)
     local state = self:to_state()
     if full then
       state.journal_generation = make_id()
-      if not write_table(path, state) then return false end
+      local module, sessions = history_module(self.id), Conversation.sessions_dir(self.project_dir)
+      local cache, err = History.prepare(module, sessions, state, self._history)
+      if not cache then
+        core.error("Assistant: %s", err)
+        return false, err
+      end
+      if state.history and PLATFORM ~= "Windows" then
+        -- Publish only after the complete manifest has been written. Windows
+        -- os.rename cannot replace an existing destination.
+        local staged = path .. ".next"
+        if not write_table(staged, state) then return false end
+        local ok, reason = os.rename(staged, path)
+        if not ok then
+          core.error("Assistant: cannot publish session manifest: %s", reason)
+          return false, reason
+        end
+      elseif not write_table(path, state) then
+        return false
+      end
+      if state.history then
+        state.messages = self.messages
+        self._history = cache
+        History.prune(module, sessions, cache)
+      end
       self._session_file = system.get_file_info(path)
       clear_journal(self.project_dir, self.id)
       self._has_saved_session = true
@@ -1755,6 +1784,7 @@ end
 ---@param id string
 ---@param project_dir string|nil
 ---@return assistant.Conversation|nil
+---@return string? error
 function Conversation.load(id, project_dir)
   project_dir = project_dir_or_default(project_dir)
   local path = Conversation.session_path(project_dir, id)
@@ -1768,10 +1798,14 @@ function Conversation.load(id, project_dir)
     return nil, "session busy"
   end
   local info = system.get_file_info(path)
-  local decoded = load_table(path)
-  if type(decoded) ~= "table" then return nil end
+  local decoded, err = load_table(path)
+  if not decoded then return nil, err end
   decoded.project_dir = project_dir
-  decoded.messages = decoded.messages or {}
+  local cache, history_error = History.restore(history_module(id), Conversation.sessions_dir(project_dir), decoded)
+  if not cache then
+    core.error("Assistant: %s for %s; saved files left intact", history_error, id)
+    return nil, history_error
+  end
   local journal, reason = Journal.restore(Conversation.journal_dir(decoded.project_dir, id), decoded)
   if not journal then
     core.error("Assistant: %s for %s; saved files left intact", reason, id)
@@ -1782,6 +1816,7 @@ function Conversation.load(id, project_dir)
     return nil
   end
   local conversation = Conversation.from_state(decoded)
+  conversation._history = decoded.history and cache or nil
   conversation._session_file = info
   conversation._write_generation = generation
   conversation._has_saved_session = true
@@ -1821,6 +1856,9 @@ function Conversation.delete(id, project_dir)
     storage.clear(storage_location(path))
     if system.get_file_info(path) then return false end
     storage.clear(storage_location(path .. ".version"))
+    if system.get_file_info(path .. ".next") then storage.clear(storage_location(path .. ".next")) end
+    local module, sessions = history_module(id), Conversation.sessions_dir(project_dir)
+    if system.get_file_info(sessions .. PATHSEP .. module) then storage.clear(module, nil, sessions) end
     clear_journal(project_dir, id)
     local raw_path = Conversation.raw_responses_path(project_dir, id)
     if system.get_file_info(raw_path) then

@@ -1,4 +1,5 @@
 local storage = require "core.storage"
+local History = require "plugins.assistant.session_history"
 
 -- Only the alternating heads are rewritten. A segment becomes visible when
 -- its head is saved, so an interrupted write leaves the previous head usable.
@@ -44,15 +45,21 @@ function Journal.changed(journal, messages, entry)
 end
 
 function Journal.needs_full_save(journal, messages)
-  return not journal or journal.count > #messages
+  if not journal or journal.count > #messages
     or (journal.count > 0 and messages[journal.count] ~= journal.anchor)
     or journal.segments >= MAX_SEGMENTS or journal.bytes >= MAX_BYTES
+    or #messages - journal.count > History.MAX_MESSAGES
+  then return true end
+  local appended = {}
+  for i = journal.count + 1, #messages do appended[#appended + 1] = messages[i] end
+  return not History.fits({ appended, journal.edits })
 end
 
 function Journal.save(directory, journal, state)
   local messages = state.messages
   local metadata = {}
   for _, key in ipairs(METADATA) do metadata[key] = state[key] end
+  if not History.fits(metadata) then return false end
   local head = {
     version = 2, generation = journal.generation, base_count = journal.base_count,
     revision = journal.revision + 1, segments = journal.segments,
@@ -128,6 +135,7 @@ end
 
 function Journal.restore(directory, state, metadata_only)
   local journal = Journal.new(state)
+  if metadata_only and type(state.history) == "table" then journal.base_count = state.history.count end
   if not system.get_file_info(directory) then return journal end
   local heads, different_base = {}, false
   for slot = 1, #HEADS do

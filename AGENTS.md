@@ -131,6 +131,14 @@ or if the saved message order is invalidated. Save once per completed tool
 batch, including any delivered queued input. Do not reintroduce full session
 saves on each tool call/result or duplicate backend save-after-done calls.
 
+`session_history.lua` keeps small bases inline and stores large bases as a
+version 2 manifest plus immutable segments in `<id>.history/`. Bound segment
+structure as well as message count to stay below core.storage's literal limit.
+Publish new segments before the manifest and prune superseded files only
+after success. Restore history before replaying the journal, and never
+replace a missing segment with an empty history. Index rebuilds use the
+manifest count and journal metadata without reading history segments.
+
 All session writers and deletion share the per-session `.lua.writing` directory
 guard. Compare the loaded `.lua.version` counter under that guard and reserve
 the next value before writing either a segment or a full session. This counter

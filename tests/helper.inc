@@ -5,7 +5,7 @@ local test_config = require "core.config"
 test_config.plugins.assistant = test_config.plugins.assistant or {}
 test_config.plugins.assistant.mcp = { enabled = false, servers = {} }
 
-for _, name in ipairs({ "agent.anthropic_models", "session_journal",
+for _, name in ipairs({ "agent.anthropic_models", "session_journal", "session_history",
   "mcp.config", "mcp.client", "mcp.protocol", "mcp.legacy", "mcp.stdio", "mcp.http", "mcp.catalog", "mcp.search", "mcp.auth", "mcp.tools", "mcp.headers", "ui.mcpservers", "ui.mcpserverdialog",
   "backend.acp_elicitation", "backend.appserver_session", "backend.compaction", "ui.codexcontrols", "ui.acpinteraction", "ui.acpconfigdialog" }) do
   local module_name = name

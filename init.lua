@@ -638,9 +638,9 @@ end
 ---@param project_dir string?
 ---@return assistant.PromptView?
 function assistant.resume_conversation(id, project_dir)
-  local conversation = Conversation.load(id, project_dir or core.root_project().path)
+  local conversation, err = Conversation.load(id, project_dir or core.root_project().path)
   if not conversation then
-    core.error("Assistant: could not load conversation %s", tostring(id))
+    core.error("Assistant: could not load conversation %s%s", tostring(id), err and ": " .. err or "")
     return
   end
   local agent = configured_agent(conversation.agent)

@@ -62,6 +62,10 @@ are stored under `.pragtical/assistant/sessions/` and
 `.pragtical/assistant/memories/` respectively.
 Sessions, memories, and their indexes use `core.storage`; raw logs remain JSONL.
 
+Back up the entire sessions directory together. Large conversations store
+messages in a matching `<id>.history/` directory. The `<id>.lua` file alone
+does not contain those messages, and `<id>.pending/` may hold recent changes.
+
 If another view has saved the same conversation, the older view cannot
 overwrite it. Preserve any unsaved text before closing that view, then reopen
 the conversation. If an interrupted save leaves a `.lua.writing` directory,
