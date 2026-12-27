@@ -38,7 +38,7 @@ Choose a mode in the conversation toolbar:
 - **Agent** implements tasks with the normal tool approval prompts.
 - **Plan** explores without changing project files, then proposes a plan.
 - **Autopilot** implements tasks without routine approval prompts after you
-  explicitly enable it for that open conversation. Its confirmation also lists
+  explicitly enable it for that conversation. Its confirmation also lists
   the host-managed MCP server configurations being trusted.
 
 Autopilot can run commands, edit or delete files, and use network tools with
@@ -49,10 +49,12 @@ New or changed MCP configurations are not trusted automatically. Questions,
 authentication, and mandatory human checkpoints still need your input.
 
 Cancel stops the current turn without changing the selected mode or revoking
-Autopilot. Close the conversation or select another mode to revoke Autopilot.
-Changing away during a turn cancels that turn; already-running commands or
-external effects cannot be undone. Saved or reopened conversations require
-fresh consent and do not retain Autopilot authorization.
+Autopilot. Your local Pragtical profile remembers consent when you reopen
+the same conversation with the same project, agent, and backend. Copying a
+session to another project or profile does not transfer that consent.
+Select another mode or delete the conversation to forget it. Changing away
+during a turn cancels that turn; already-running commands or external effects
+cannot be undone.
 
 ## Project Context
 

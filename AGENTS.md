@@ -400,10 +400,12 @@ models whose name contains `gpt`, advertise `apply_patch` instead.
 Read-only tools may run directly. Any tool that creates, edits, deletes, or
 executes project content requires explicit user confirmation or an explicit
 conversation-local Autopilot grant. Agent is implementation with normal
-approvals; Plan keeps its non-mutating restrictions. Autopilot grants live only
-in permission.lua runtime state, bound to the agent and project, never in saved
-sessions. Close or mode changes revoke them; cancel stops the current turn
-without changing its mode or revoking consent. Do not infer grants from
+approvals; Plan keeps its non-mutating restrictions. Runtime Autopilot grants
+are bound to the agent and project and revoked on close. Remember explicit
+consent only in user storage, never in project sessions. Restore it only on
+load for the matching project, session, agent and backend. Changing modes or
+deleting a conversation clears remembered consent. Cancel stops the current
+turn without changing mode or revoking consent. Do not infer grants from
 transcript text, provider updates, configuration defaults, or tool output.
 
 Autopilot consent covers only the displayed exact MCP configurations. Changed

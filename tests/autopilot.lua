@@ -26,10 +26,12 @@ test.describe("conversation Autopilot", function()
     settings.load = old_load
     common.rm(root, true)
   end)
-  local function view_for(agent)
+  local function view_for(agent, conversation)
     agent = agent or Ollama()
-    local conversation = Conversation(agent, root)
-    conversation.save = function() return true end
+    if not conversation then
+      conversation = Conversation(agent, root)
+      conversation.save = function() return true end
+    end
     local view = PromptView { agent = agent, conversation = conversation,
       backend = { cancel = function() end, close = function() end } }
     views[#views + 1] = view
@@ -39,6 +41,70 @@ test.describe("conversation Autopilot", function()
     test.equal(view.interaction_current.request.id, "autopilot-consent")
     view.interaction_current.options.submit("", { value = "enable" })
   end
+
+  test.it("remembers explicit consent on reopen and forgets it on mode changes or deletion", function()
+    local agent = Ollama()
+    local c = Conversation(agent, root)
+    local view = view_for(agent, c)
+    view:set_collaboration_mode("__assistant_autopilot")
+    accept(view)
+    view:try_close(function() end)
+    test.equal(permission.autopilot(agent, c), false)
+
+    local restored = PromptView.from_state({ id = c.id, project_dir = root })
+    views[#views + 1] = restored
+    test.equal(restored.mode_select:get_selected_data(), "__assistant_autopilot")
+    test.equal(permission.autopilot(restored.agent, restored.conversation), true)
+    restored:set_collaboration_mode("implementation")
+    restored:try_close(function() end)
+
+    local reopened, next_agent, next_c = view_for(Ollama(), assert(Conversation.load(c.id, root)))
+    test.equal(permission.autopilot(next_agent, next_c), false)
+    reopened:set_collaboration_mode("__assistant_autopilot")
+    accept(reopened)
+    reopened:try_close(function() end)
+    test.ok(Conversation.delete(c.id, root))
+    local replacement = Conversation(agent, root)
+    replacement.id = c.id
+    test.ok(replacement:save())
+    local _, other, loaded = view_for(Ollama(), assert(Conversation.load(c.id, root)))
+    test.equal(permission.autopilot(other, loaded), false)
+  end)
+
+  test.it("limits restored consent to the saved session, project, agent and exact server identity", function()
+    local agent = Ollama()
+    local c = Conversation(agent, root)
+    c.collaboration_mode = "implementation"
+    test.ok(c:save())
+    permission.grant_autopilot(c, agent, { docs = "original" })
+    test.ok(permission.remember_autopilot(c, agent))
+    permission.revoke_autopilot(c)
+    local loaded = assert(Conversation.load(c.id, root))
+    permission.restore_autopilot(loaded, agent)
+    test.equal(permission.autopilot_server(agent, loaded, "docs", "original"), true)
+    test.equal(permission.autopilot_server(agent, loaded, "docs", "changed"), false)
+    test.equal(permission.autopilot_server(agent, loaded, "new", "original"), false)
+    local copy = Conversation.from_state(c:to_state())
+    permission.restore_autopilot(copy, agent)
+    test.equal(permission.autopilot(agent, copy), false)
+    local different = assert(Conversation.load(c.id, root))
+    local other = Codex()
+    permission.restore_autopilot(different, other)
+    test.equal(permission.autopilot(other, different), false)
+    different.collaboration_mode = "plan"
+    permission.restore_autopilot(different, agent)
+    different.collaboration_mode = "implementation"
+    test.equal(permission.autopilot(agent, different), false)
+    different.created_at = "replacement"
+    permission.restore_autopilot(different, agent)
+    test.equal(permission.autopilot(agent, different), false)
+    different.created_at = c.created_at
+    different.project_dir = root .. PATHSEP .. "copy"
+    common.mkdirp(different.project_dir)
+    permission.restore_autopilot(different, agent)
+    test.equal(permission.autopilot(agent, different), false)
+    test.ok(Conversation.delete(c.id, root))
+  end)
 
   test.it("binds grants to the agent and project, not serialized state", function()
     local agent = Ollama()

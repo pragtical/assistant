@@ -1,4 +1,5 @@
 local common = require "core.common"
+local storage = require "core.storage"
 
 ---Permission classifier for local assistant tool calls.
 ---
@@ -10,6 +11,22 @@ local permission = {}
 
 -- Consent is deliberately outside serialized conversation and agent state.
 local grants = setmetatable({}, { __mode = "k" })
+
+-- Only local user storage can remember consent. Never derive a storage
+-- path from an unchecked project-provided session ID.
+local function consent_key(id)
+  if type(id) == "string" and id:match("^[%w_-]+$") then return "autopilot-" .. id end
+end
+
+local function consent_for(id, project_dir)
+  local key = consent_key(id)
+  if not key or not project_dir then return end
+  local ok, record = pcall(storage.load, "assistant", key)
+  if ok and type(record) == "table" and record.id == id and type(record.project) == "string"
+    and record.project == system.absolute_path(project_dir) then
+    return record, key
+  end
+end
 
 ---Record explicit UI consent, never model- or transcript-supplied authority.
 ---@param conversation assistant.Conversation
@@ -24,6 +41,34 @@ end
 ---@param conversation assistant.Conversation
 function permission.revoke_autopilot(conversation)
   grants[conversation] = nil
+end
+
+-- Called only after the user accepted the prompt and the session was saved.
+function permission.remember_autopilot(conversation, agent)
+  local key = consent_key(conversation.id)
+  local project = conversation.project_dir and system.absolute_path(conversation.project_dir)
+  if not key or not project or not permission.autopilot(agent, conversation) then return false end
+  return storage.save("assistant", key, {
+    id = conversation.id, created_at = conversation.created_at,
+    project = project, agent = agent.name, backend = agent.backend,
+    servers = grants[conversation].servers
+  })
+end
+
+function permission.restore_autopilot(conversation, agent)
+  if not conversation._loaded_session_id or conversation._loaded_session_id ~= conversation.id
+    or agent:normalize_collaboration_mode(conversation.collaboration_mode) ~= "implementation" then return end
+  local record = consent_for(conversation.id, conversation.project_dir)
+  if record and record.created_at == conversation.created_at
+    and record.agent == agent.name and record.backend == agent.backend
+    and conversation.agent == agent.name and type(record.servers) == "table" then
+    permission.grant_autopilot(conversation, agent, record.servers)
+  end
+end
+
+function permission.forget_autopilot(id, project_dir)
+  local record, key = consent_for(id, project_dir)
+  if record then storage.clear("assistant", key) end
 end
 
 ---@param agent assistant.Agent

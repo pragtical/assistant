@@ -1816,6 +1816,7 @@ function Conversation.load(id, project_dir)
     return nil
   end
   local conversation = Conversation.from_state(decoded)
+  conversation._loaded_session_id = id
   conversation._history = decoded.history and cache or nil
   conversation._session_file = info
   conversation._write_generation = generation
@@ -1855,6 +1856,7 @@ function Conversation.delete(id, project_dir)
   return with_session_guard(path, function()
     storage.clear(storage_location(path))
     if system.get_file_info(path) then return false end
+    permission.forget_autopilot(id, project_dir)
     storage.clear(storage_location(path .. ".version"))
     if system.get_file_info(path .. ".next") then storage.clear(storage_location(path .. ".next")) end
     local module, sessions = history_module(id), Conversation.sessions_dir(project_dir)

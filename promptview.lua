@@ -556,6 +556,8 @@ function PromptView:new(options)
   permission.revoke_autopilot(self.conversation)
   if self.agent:normalize_collaboration_mode(self.conversation.collaboration_mode) == "autopilot" then
     self.conversation.collaboration_mode = self.agent:build_collaboration_mode("implementation")
+  else
+    permission.restore_autopilot(self.conversation, self.agent)
   end
   if self.conversation.reasoning_effort ~= nil then
     self.agent.reasoning_effort = self.conversation.reasoning_effort
@@ -1021,7 +1023,8 @@ function PromptView:set_collaboration_mode(mode)
     self:enter_interaction("local_ui", request, "Enable Autopilot?", {
       body = "Preauthorize tool calls for this conversation, including commands, writes, deletions, and network access. "
         .. "Commands and MCP servers run with your account access; this is not a sandbox. File-tool path checks and native provider restrictions remain. "
-        .. "Questions, authentication, and mandatory human checkpoints still require you. Close or change mode to revoke. Cancel stops only the current turn."
+        .. "Questions, authentication, and mandatory human checkpoints still require you. "
+        .. "This device remembers consent when you reopen this conversation. Change mode to revoke. Cancel stops only the current turn."
         .. (#lines > 0 and "\n\nAlso trust these exact MCP configurations:\n" .. table.concat(lines, "\n") or ""),
       suggest = function() return {
         { text = "Keep approvals", value = "deny" }, { text = "Enable Autopilot", value = "enable" }
@@ -1032,8 +1035,9 @@ function PromptView:set_collaboration_mode(mode)
         if self.closed or self.autopilot_confirmation ~= request then return end
         self.autopilot_confirmation = nil
         self.pending_local_ui_request = nil
-        if choice and choice.value == "enable" and self.agent == agent
-          and self.conversation.project_dir == project and self.submit_generation == generation then
+        local enable = choice and choice.value == "enable" and self.agent == agent
+          and self.conversation.project_dir == project and self.submit_generation == generation
+        if enable then
           local implementation = "implementation"
           for id in pairs(self.agent.collaboration_modes_by_id or {}) do
             if self.agent:normalize_collaboration_mode(id) == "implementation" then implementation = id; break end
@@ -1043,7 +1047,11 @@ function PromptView:set_collaboration_mode(mode)
         end
         self:reset_collaboration_modes(self.agent:get_collaboration_modes())
         self.conversation:touch()
-        self.conversation:save_delta()
+        local saved = self.conversation:save_delta()
+        if enable and self.conversation._has_saved_session
+          and (not saved or not permission.remember_autopilot(self.conversation, agent)) then
+          core.warn("Assistant: could not remember Autopilot for this conversation")
+        end
         self:refresh()
       end
     })
@@ -1053,6 +1061,7 @@ function PromptView:set_collaboration_mode(mode)
     self:cancel()
   end
   permission.revoke_autopilot(self.conversation)
+  permission.forget_autopilot(self.conversation.id, self.conversation.project_dir)
   self.conversation.collaboration_mode = mode
   local old_on_change = self.mode_select.on_change
   self.mode_select.on_change = function() end
