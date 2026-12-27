@@ -1744,7 +1744,7 @@ end
 ---@return boolean
 function Conversation:append_raw_responses(entries)
   local conf = config.plugins.assistant or {}
-  if conf.log_raw_messages == false then return false end
+  if conf.log_raw_messages ~= true then return false end
   if not self.project_dir then return false end
   if not mkdirp(Conversation.sessions_dir(self.project_dir)) then return false end
   local path = Conversation.raw_responses_path(self.project_dir, self.id)

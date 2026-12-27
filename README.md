@@ -62,7 +62,10 @@ Conversations include project instructions from `AGENTS.md`, project-local
 memories, and current environment information. Saved conversations and memories
 are stored under `.pragtical/assistant/sessions/` and
 `.pragtical/assistant/memories/` respectively.
-Sessions, memories, and their indexes use `core.storage`; raw logs remain JSONL.
+Sessions, memories, and their indexes use `core.storage`. **Raw Message Logging**
+(`log_raw_messages`) is off by default. Enable it for troubleshooting with
+**View Raw Responses**. The per-session JSONL logs can be large and may
+contain sensitive prompts, file contents, and tool output.
 
 Back up the entire sessions directory together. Large conversations store
 messages in a matching `<id>.history/` directory. The `<id>.lua` file alone

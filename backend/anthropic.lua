@@ -10,6 +10,7 @@ local permission = require "plugins.assistant.permission"
 local stream_state = require "plugins.assistant.stream_state"
 local Tool = require "plugins.assistant.tool"
 local compaction = require "plugins.assistant.backend.compaction"
+local audit = require "plugins.assistant.backend.request_audit"
 
 ---Anthropic Messages API streaming backend.
 ---
@@ -461,27 +462,6 @@ local function raw_request_payload(payload)
   return copy
 end
 
----Return a stable short hash for request-audit text.
----@param text string
----@return string
-local function audit_hash(text)
-  text = tostring(text or "")
-  local hash = 2166136261
-  for index = 1, #text do
-    hash = (hash * 16777619 + text:byte(index)) % 4294967296
-  end
-  return string.format("%08x", hash)
-end
-
----Return a compact preview for request-audit entries.
----@param text string
----@return string
-local function audit_preview(text)
-  text = tostring(text or ""):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
-  if #text > 220 then text = text:sub(1, 220) .. "..." end
-  return text
-end
-
 ---Return the text content of a provider message.
 ---@param message table
 ---@return string
@@ -503,8 +483,9 @@ end
 
 ---Return function/tool call summaries for a provider message.
 ---@param message table
+---@param audit_hash fun(text: string): string
 ---@return table[]
-local function provider_message_tool_calls(message)
+local function provider_message_tool_calls(message, audit_hash)
   local calls = {}
   if type(message) ~= "table" then return calls end
   if type(message.content) == "table" then
@@ -516,7 +497,7 @@ local function provider_message_tool_calls(message)
           name = block.name,
           arguments_bytes = #args,
           arguments_hash = audit_hash(args),
-          arguments_preview = audit_preview(args)
+          arguments_preview = audit.preview(args)
         })
       end
     end
@@ -532,6 +513,7 @@ end
 ---@param round integer
 ---@return table
 local function request_audit_payload(agent, conversation, payload, round)
+  local audit_hash = audit.new_hash()
   local messages = type(payload) == "table" and type(payload.messages) == "table" and payload.messages or {}
   local message_summaries = {}
   local totals = {
@@ -543,7 +525,7 @@ local function request_audit_payload(agent, conversation, payload, round)
   local tool_result_counts = {}
   for index, message in ipairs(messages) do
     local text = provider_message_text(message)
-    local calls = provider_message_tool_calls(message)
+    local calls = provider_message_tool_calls(message, audit_hash)
     local role = tostring(type(message) == "table" and (message.role or message.type) or "")
     totals.content_bytes = totals.content_bytes + #text
     totals.tool_calls = totals.tool_calls + #calls
@@ -563,7 +545,7 @@ local function request_audit_payload(agent, conversation, payload, round)
       role = role,
       bytes = #text,
       hash = audit_hash(text),
-      preview = audit_preview(text),
+      preview = audit.preview(text),
       tool_calls = #calls > 0 and calls or nil
     })
   end
@@ -1506,6 +1488,7 @@ function AnthropicBackend:send(agent, conversation, callback)
     end
     ---Handle record stream event.
     local function record_stream_event(event_type, data)
+      if not Backend.raw_logging_enabled() then return end
       table.insert(raw_stream_entries, {
         kind = "anthropic-stream-event",
         event = event_type,
@@ -1790,8 +1773,12 @@ function AnthropicBackend:send(agent, conversation, callback)
     local payload = agent:build_payload(conversation)
     local tools_available = tools_enabled
     local body = jsonutil.encode(payload)
-    conversation:append_raw_response("anthropic-request", raw_request_payload(payload))
-    conversation:append_raw_response("anthropic-request-audit", request_audit_payload(agent, conversation, payload, round))
+    if is_cancelled() then fail("request cancelled"); return end
+    if Backend.raw_logging_enabled() then
+      conversation:append_raw_response("anthropic-request", raw_request_payload(payload))
+      conversation:append_raw_response("anthropic-request-audit", request_audit_payload(agent, conversation, payload, round))
+      if is_cancelled() then fail("request cancelled"); return end
+    end
 
     if payload.stream then
       send_streaming(payload, body, round, tools_available, recovered or preserve_server_turn)

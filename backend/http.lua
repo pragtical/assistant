@@ -10,6 +10,7 @@ local permission = require "plugins.assistant.permission"
 local stream_state = require "plugins.assistant.stream_state"
 local Tool = require "plugins.assistant.tool"
 local compaction = require "plugins.assistant.backend.compaction"
+local audit = require "plugins.assistant.backend.request_audit"
 
 ---HTTP backend for OpenAI-compatible chat and Responses providers.
 ---@class assistant.backend.HttpBackend : assistant.Backend
@@ -884,29 +885,6 @@ local function raw_request_payload(payload)
   return copy
 end
 
----Return a stable short hash for request-audit text.
----@param text string
----@return string
-local function audit_hash(text)
-  text = tostring(text or "")
-  local hash = 2166136261
-  for index = 1, #text do
-    hash = (hash * 16777619 + text:byte(index)) % 4294967296
-  end
-  return string.format("%08x", hash)
-end
-
----Return a compact preview for request-audit entries.
----@param text string
----@return string
-local function audit_preview(text)
-  text = tostring(text or "")
-  if #text > 16384 then text = text:sub(1, 16384) end
-  text = text:gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
-  if #text > 220 then text = text:sub(1, 220) .. "..." end
-  return text
-end
-
 ---Return the text content of a provider message.
 ---@param message table
 ---@return string
@@ -928,8 +906,9 @@ end
 
 ---Return function/tool call summaries for a provider message.
 ---@param message table
+---@param audit_hash fun(text: string): string
 ---@return table[]
-local function provider_message_tool_calls(message)
+local function provider_message_tool_calls(message, audit_hash)
   local calls = {}
   if type(message) ~= "table" then return calls end
   if type(message.tool_calls) == "table" then
@@ -941,7 +920,7 @@ local function provider_message_tool_calls(message)
         name = fn.name,
         arguments_bytes = #args,
         arguments_hash = audit_hash(args),
-        arguments_preview = audit_preview(args)
+        arguments_preview = audit.preview(args, 16384)
       })
     end
   elseif message.type == "function_call" then
@@ -951,7 +930,7 @@ local function provider_message_tool_calls(message)
       name = message.name,
       arguments_bytes = #args,
       arguments_hash = audit_hash(args),
-      arguments_preview = audit_preview(args)
+      arguments_preview = audit.preview(args, 16384)
     })
   end
   return calls
@@ -965,6 +944,7 @@ end
 ---@param round integer
 ---@return table
 local function request_audit_payload(agent, conversation, payload, round)
+  local audit_hash = audit.new_hash()
   local messages = type(payload) == "table" and type(payload.messages) == "table" and payload.messages or {}
   local message_summaries = {}
   local totals = {
@@ -976,7 +956,7 @@ local function request_audit_payload(agent, conversation, payload, round)
   local tool_result_counts = {}
   for index, message in ipairs(messages) do
     local text = provider_message_text(message)
-    local calls = provider_message_tool_calls(message)
+    local calls = provider_message_tool_calls(message, audit_hash)
     local role = tostring(type(message) == "table" and (message.role or message.type) or "")
     totals.content_bytes = totals.content_bytes + #text
     totals.tool_calls = totals.tool_calls + #calls
@@ -992,7 +972,7 @@ local function request_audit_payload(agent, conversation, payload, round)
       role = role,
       bytes = #text,
       hash = audit_hash(text),
-      preview = audit_preview(text),
+      preview = audit.preview(text, 16384),
       tool_call_id = type(message) == "table" and (message.tool_call_id or message.call_id) or nil,
       tool_calls = #calls > 0 and calls or nil
     })
@@ -1729,6 +1709,7 @@ function HttpBackend:send(agent, conversation, callback)
     end
     ---Handle record stream event.
     local function record_stream_event(data)
+      if not Backend.raw_logging_enabled() then return end
       table.insert(raw_stream_entries, {
         kind = "http-stream-event",
         data = data
@@ -1960,8 +1941,12 @@ function HttpBackend:send(agent, conversation, callback)
       end
     end
     local body = jsonutil.encode(payload)
-    conversation:append_raw_response("http-request", raw_request_payload(payload))
-    conversation:append_raw_response("http-request-audit", request_audit_payload(agent, conversation, payload, round))
+    if is_cancelled() then fail("request cancelled"); return end
+    if Backend.raw_logging_enabled() then
+      conversation:append_raw_response("http-request", raw_request_payload(payload))
+      conversation:append_raw_response("http-request-audit", request_audit_payload(agent, conversation, payload, round))
+      if is_cancelled() then fail("request cancelled"); return end
+    end
 
     if payload.stream then
       send_streaming(payload, body, round, tools_available, recovered)

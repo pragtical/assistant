@@ -834,10 +834,12 @@ test.describe("assistant conversation", function()
     test.equal(markdown:find('"patch"', 1, true), nil)
   end)
 
-  test.it("skips raw response storage when raw logging is disabled", function()
-    config.plugins.assistant.log_raw_messages = false
+  test.it("only stores raw responses when logging is explicitly enabled", function()
     local conversation = Conversation(Ollama(), root)
 
+    config.plugins.assistant.log_raw_messages = nil
+    test.equal(conversation:append_raw_response("event", { text = "raw" }), false)
+    config.plugins.assistant.log_raw_messages = false
     test.equal(conversation:append_raw_response("event", { text = "raw" }), false)
     test.equal(conversation:raw_responses_text(), "")
     test.equal(system.get_file_info(Conversation.raw_responses_path(root, conversation.id)), nil)

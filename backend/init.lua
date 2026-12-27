@@ -1,4 +1,5 @@
 local Object = require "core.object"
+local config = require "core.config"
 
 ---Abstract communication backend for assistant agents.
 ---
@@ -11,6 +12,10 @@ local Object = require "core.object"
 ---@field request_id integer
 ---@field super core.object
 local Backend = Object:extend()
+
+function Backend.raw_logging_enabled()
+  return (config.plugins.assistant or {}).log_raw_messages == true
+end
 
 Backend.QUEUED_CONTINUATION = "Continue the task, taking the newly queued user messages into account. "
   .. "Follow any changes of direction or requests to stop instead of continuing outdated work."

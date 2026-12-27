@@ -1076,6 +1076,27 @@ test.describe("assistant http backend", function()
     test.equal(response:find("\n| **15** |", 1, true) ~= nil, true)
   end)
 
+  test.it("skips request audits by default for both HTTP backends", function()
+    local audit = require "plugins.assistant.backend.request_audit"
+    local Anthropic = require "plugins.assistant.agent.anthropic"
+    local AnthropicBackend = require "plugins.assistant.backend.anthropic"
+    config.plugins.assistant.log_raw_messages = nil
+    local requests, audits = 0, 0
+    local post, new_hash = http.post, audit.new_hash
+    http.post = function() requests = requests + 1 end
+    audit.new_hash = function() audits = audits + 1; return new_hash() end
+    local ok, err = pcall(function()
+      local agent = Ollama({ stream = false })
+      HttpBackend():send(agent, Conversation(agent, "project"), function() end)
+      agent = Anthropic({ stream = false })
+      AnthropicBackend():send(agent, Conversation(agent, "project"), function() end)
+    end)
+    http.post, audit.new_hash = post, new_hash
+    assert(ok, err)
+    test.equal(requests, 2)
+    test.equal(audits, 0)
+  end)
+
   test.it("records raw http requests and responses for raw response view", function()
     local old_post = http.post
     http.post = function(_, _, _, options)
@@ -1096,6 +1117,8 @@ test.describe("assistant http backend", function()
     http.post = old_post
     local raw = conversation:raw_responses_text()
     test.equal(raw:find('"kind":"http-request"', 1, true) ~= nil, true)
+    test.equal(raw:find('"kind":"http-request-audit"', 1, true) ~= nil, true)
+    test.equal(raw:find('"preview":"hello"', 1, true) ~= nil, true)
     test.equal(raw:find('"kind":"http-response"', 1, true) ~= nil, true)
     test.equal(raw:find('"content":"hello"', 1, true) ~= nil, true)
   end)

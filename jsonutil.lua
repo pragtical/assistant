@@ -12,88 +12,84 @@ jsonutil.empty_array = setmetatable({}, { __jsonutil_empty_array = true })
 -- background thread costs ~2 ms, so yield less often for large payloads.
 local YIELD_EVERY = 1024
 
-local escape_char_map = {
-  ["\\"] = "\\",
-  ["\""] = "\"",
-  ["\b"] = "b",
-  ["\f"] = "f",
-  ["\n"] = "n",
-  ["\r"] = "r",
-  ["\t"] = "t"
+local escapes = {
+  [34] = '\\"', [92] = "\\\\", [8] = "\\b", [12] = "\\f",
+  [10] = "\\n", [13] = "\\r", [9] = "\\t"
 }
+for byte = 0, 31 do
+  escapes[byte] = escapes[byte] or string.format("\\u%04x", byte)
+end
 
----Handle maybe yield.
+-- Bound the number of fragments held for escape-heavy tool output. This
+-- keeps the final non-yielding table.concat small even on long histories.
+local function flush_parts(state)
+  if #state.parts < 4096 then return end
+  state.chunks = state.chunks or {}
+  state.chunks[#state.chunks + 1] = table.concat(state.parts)
+  state.parts = {}
+end
+
 local function maybe_yield(state)
   state.count = (state.count or 0) + 1
   if state.count % (state.yield_every or YIELD_EVERY) == 0 and coroutine.isyieldable() then
+    flush_parts(state)
     coroutine.yield()
+    state.deadline = nil
   end
 end
 
--- Fast path for large provider payloads: LuaJIT byte scans avoid slow Lua
--- pattern matching on clean strings (3 MB string: ~57 ms gsub -> ~4 ms scan).
----Return whether a string needs JSON escaping.
----@param value string
----@return boolean
-local function needs_escape(value)
-  local index = 1
-  local length = #value
-  while index <= length do
-    local byte = value:byte(index)
-    if byte < 32 or byte == 34 or byte == 92 then
-      return true
-    end
-    index = index + 1
-  end
-  return false
-end
-
----Encode a string without sentinel handling.
----@param value string
----@return string
-local function encode_raw_string(value)
-  if not needs_escape(value) then
-    return '"' .. value .. '"'
-  end
-  local parts = {}
+-- A single tool result can outweigh thousands of ordinary JSON fields.
+-- Keep the byte scan cheap and check the clock outside its inner loop.
+local function encode_raw_string(value, state)
   local start = 1
-  local index = 1
-  local length = #value
-  while index <= length do
-    local byte = value:byte(index)
-    if byte < 32 or byte == 34 or byte == 92 then
-      if index > start then
-        parts[#parts + 1] = value:sub(start, index - 1)
+  local parts = state.parts
+  parts[#parts + 1] = '"'
+  for first = 1, #value, 32768 do
+    local last = math.min(first + 32767, #value)
+    for index = first, last do
+      local byte = value:byte(index)
+      if byte < 32 or byte == 34 or byte == 92 then
+        if index > start then
+          parts[#parts + 1] = value:sub(start, index - 1)
+        end
+        parts[#parts + 1] = escapes[byte]
+        start = index + 1
       end
-      if byte == 34 then
-        parts[#parts + 1] = '\\"'
-      elseif byte == 92 then
-        parts[#parts + 1] = '\\\\'
-      else
-        local char = string.char(byte)
-        parts[#parts + 1] = "\\" .. (escape_char_map[char] or string.format("u%04x", byte))
-      end
-      start = index + 1
     end
-    index = index + 1
+    state.bytes = state.bytes + last - first + 1
+    if state.bytes >= 32768 then
+      flush_parts(state)
+      parts = state.parts
+      state.bytes = 0
+      if coroutine.isyieldable() then
+        local now = system.get_time()
+        if not state.deadline then
+          state.deadline = now + 0.004
+        elseif now >= state.deadline then
+          coroutine.yield()
+          state.deadline = system.get_time() + 0.004
+        end
+      end
+    end
   end
-  if start <= length then
-    parts[#parts + 1] = value:sub(start, length)
-  end
-  return '"' .. table.concat(parts) .. '"'
+  if start <= #value then parts[#parts + 1] = value:sub(start) end
+  parts[#parts + 1] = '"'
 end
 
----Handle encode string.
-local function encode_string(value, literal)
-  if not literal and value == core_json.null then return "null" end
+local function encode_string(value, state)
+  local literal = state.literal_strings
+  local parts = state.parts
   local flag = core_json.number_flag
-  if not literal and type(flag) == "string"
+  if not literal and value == core_json.null then
+    parts[#parts + 1] = "null"
+  elseif not literal and type(flag) == "string"
     and #value > #flag
     and value:sub(1, #flag) == flag
   then
-    return value:sub(#flag + 1)
+    parts[#parts + 1] = value:sub(#flag + 1)
+  else
+    encode_raw_string(value, state)
   end
-  return encode_raw_string(value)
 end
 
 local encode_value
@@ -106,10 +102,9 @@ end
 
 ---Handle encode table.
 local function encode_table(value, state, stack)
-  if is_empty_array_marker(value) then return "[]" end
+  if is_empty_array_marker(value) then state.parts[#state.parts + 1] = "[]"; return end
   if stack[value] then error("circular reference") end
   stack[value] = true
-  local result = {}
   if rawget(value, 1) ~= nil or next(value) == nil then
     local count = 0
     for key in pairs(value) do
@@ -120,11 +115,14 @@ local function encode_table(value, state, stack)
       maybe_yield(state)
     end
     if count ~= #value then error("invalid table: sparse array") end
-    for _, item in ipairs(value) do
-      result[#result + 1] = encode_value(item, state, stack)
+    state.parts[#state.parts + 1] = count > 0 and "[" or "{}"
+    for i, item in ipairs(value) do
+      if i > 1 then state.parts[#state.parts + 1] = "," end
+      encode_value(item, state, stack)
     end
+    if count > 0 then state.parts[#state.parts + 1] = "]" end
     stack[value] = nil
-    return #result > 0 and ("[" .. table.concat(result, ",") .. "]") or "{}"
+    return
   end
   local keys = {}
   for key in pairs(value) do
@@ -135,27 +133,37 @@ local function encode_table(value, state, stack)
     maybe_yield(state)
   end
   table.sort(keys)
-  for _, key in ipairs(keys) do
-    result[#result + 1] = encode_string(key, state.literal_strings) .. ":" .. encode_value(value[key], state, stack)
+  state.parts[#state.parts + 1] = "{"
+  for i, key in ipairs(keys) do
+    if i > 1 then state.parts[#state.parts + 1] = "," end
+    encode_string(key, state)
+    state.parts[#state.parts + 1] = ":"
+    encode_value(value[key], state, stack)
   end
+  state.parts[#state.parts + 1] = "}"
   stack[value] = nil
-  return "{" .. table.concat(result, ",") .. "}"
 end
 
 encode_value = function(value, state, stack)
   maybe_yield(state)
   local kind = type(value)
-  if kind == "nil" then return "null" end
-  if kind == "string" then return encode_string(value, state.literal_strings) end
-  if kind == "number" then
+  local parts = state.parts
+  if kind == "nil" then
+    parts[#parts + 1] = "null"
+  elseif kind == "string" then
+    encode_string(value, state)
+  elseif kind == "number" then
     if value ~= value or value <= -math.huge or value >= math.huge then
       error("unexpected number value '" .. tostring(value) .. "'")
     end
-    return string.format("%.14g", value)
+    parts[#parts + 1] = string.format("%.14g", value)
+  elseif kind == "boolean" then
+    parts[#parts + 1] = tostring(value)
+  elseif kind == "table" then
+    encode_table(value, state, stack)
+  else
+    error("unexpected type '" .. kind .. "'")
   end
-  if kind == "boolean" then return tostring(value) end
-  if kind == "table" then return encode_table(value, state, stack) end
-  error("unexpected type '" .. kind .. "'")
 end
 
 ---Encode ordered JSON; literal_strings disables Pragtical sentinel interpretation.
@@ -163,9 +171,19 @@ end
 ---@param options table|boolean|nil
 ---@return string
 function jsonutil.encode(value, options)
-  local state = type(options) == "table" and options or {}
-  local encoded = encode_value(value, state, {})
-  if options == true or state.prettify then return core_json.prettify(encoded) end
+  local opts = type(options) == "table" and options or {}
+  local state = {
+    yield_every = opts.yield_every, literal_strings = opts.literal_strings,
+    bytes = 0, parts = {}
+  }
+  -- Assemble once instead of copying the full history at every nesting level.
+  encode_value(value, state, {})
+  local encoded = table.concat(state.parts)
+  if state.chunks then
+    state.chunks[#state.chunks + 1] = encoded
+    encoded = table.concat(state.chunks)
+  end
+  if options == true or opts.prettify then return core_json.prettify(encoded) end
   return encoded
 end
 

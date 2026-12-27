@@ -64,7 +64,7 @@ config.plugins.assistant = common.merge({
   agents = agent_config.defaults(),
   debug = false,
   log_protocol = false,
-  log_raw_messages = true,
+  log_raw_messages = false,
   verbose_tool_calling = false,
   verbose_activity = false,
   reasoning_activity_messages = false,
@@ -231,10 +231,10 @@ config.plugins.assistant = common.merge({
     },
     {
       label = "Raw Message Logging",
-      description = "Record per-conversation raw client requests and provider responses for View Raw Responses. Disable to reduce memory and disk usage.",
+      description = "Record requests and responses for debugging with View Raw Responses. Logs can be large and contain sensitive data.",
       path = "log_raw_messages",
       type = "toggle",
-      default = true
+      default = false
     },
     {
       label = "Verbose Tool Calling",

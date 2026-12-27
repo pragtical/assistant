@@ -52,12 +52,6 @@ local function protocol_log(...)
   if conf.debug then core.log(...) end
 end
 
----Handle raw logging enabled.
-local function raw_logging_enabled()
-  local conf = config.plugins.assistant or {}
-  return conf.log_raw_messages ~= false
-end
-
 ---Return whether reasoning activity messages are enabled.
 ---@return boolean enabled
 local function reasoning_activity_messages_enabled()
@@ -67,7 +61,7 @@ end
 
 ---Append raw message.
 local function append_raw_message(conversation, kind, message)
-  if raw_logging_enabled() and conversation and conversation.append_raw_response then
+  if Backend.raw_logging_enabled() and conversation and conversation.append_raw_response then
     conversation:append_raw_response(kind, message)
   end
 end

@@ -99,12 +99,6 @@ local function append_protocol_log(agent, conversation, direction, message)
   end
 end
 
----Handle raw logging enabled.
-local function raw_logging_enabled()
-  local conf = config.plugins.assistant or {}
-  return conf.log_raw_messages ~= false
-end
-
 ---Append raw message.
 local function append_raw_message(conversation, kind, message)
   if conversation and type(conversation.append_raw_response) == "function" then
@@ -702,7 +696,7 @@ end
 
 ---Handle queue raw response.
 local function queue_raw_response(conversation, state, kind, data)
-  if not raw_logging_enabled() then return end
+  if not Backend.raw_logging_enabled() then return end
   if not state.raw_responses then
     conversation:append_raw_response(kind, compact_appserver_message(data))
     return

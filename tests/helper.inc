@@ -7,7 +7,8 @@ test_config.plugins.assistant.mcp = { enabled = false, servers = {} }
 
 for _, name in ipairs({ "agent.anthropic_models", "session_journal", "session_history",
   "mcp.config", "mcp.client", "mcp.protocol", "mcp.legacy", "mcp.stdio", "mcp.http", "mcp.catalog", "mcp.search", "mcp.auth", "mcp.tools", "mcp.headers", "ui.mcpservers", "ui.mcpserverdialog",
-  "backend.acp_elicitation", "backend.appserver_session", "backend.compaction", "ui.codexcontrols", "ui.acpinteraction", "ui.acpconfigdialog" }) do
+  "backend.acp_elicitation", "backend.appserver_session", "backend.compaction", "backend.request_audit",
+  "ui.codexcontrols", "ui.acpinteraction", "ui.acpconfigdialog" }) do
   local module_name = name
   package.preload["plugins.assistant." .. module_name] = function()
     return dofile((module_name:gsub("%.", "/")) .. ".lua")

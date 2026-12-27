@@ -85,6 +85,26 @@ test.describe("assistant json utilities", function()
     test.equal(yields > 0, true)
   end)
 
+  test.it("yields within one large tool result without changing the encoded bytes", function()
+    local text = string.rep('a\n"\\\1', 40000)
+    local expected = '{"messages":[{"content":"' .. string.rep('a\\n\\"\\\\\\u0001', 40000)
+      .. '","role":"tool"}],"stream":true}'
+    local thread = coroutine.create(function()
+      return jsonutil.encode({ messages = { { role = "tool", content = text } }, stream = true })
+    end)
+    local clock, now = system.get_time, 0
+    system.get_time = function() now = now + 0.01; return now end
+    local ok, result = coroutine.resume(thread)
+    system.get_time = clock
+    test.equal(ok, true)
+    test.equal(coroutine.status(thread), "suspended")
+    while coroutine.status(thread) ~= "dead" do
+      ok, result = coroutine.resume(thread)
+      test.equal(ok, true)
+    end
+    test.equal(result == expected, true)
+  end)
+
   test.it("can encode an explicit empty array", function()
     local encoded = jsonutil.encode({
       mcpServers = jsonutil.empty_array
