@@ -583,6 +583,16 @@ test.describe("assistant tools", function()
     }, "\n"))
   end)
 
+  test.it("yields during large file writes as well as after closing", function()
+    local yields = 0
+    tool_context.yield_ui = function() yields = yields + 1 end
+    local text = string.rep("a", 17 * tool_context.FILE_CHUNK_SIZE)
+    local path = root .. PATHSEP .. "large.txt"
+    test.ok(tool_context.write_file(path, text))
+    test.ok(yields >= 2)
+    test.equal(read_fixture(path), text)
+  end)
+
   test.it("cooperatively yields during new read write and edit tools", function()
     local yields = 0
     tool_context.yield_ui = function()

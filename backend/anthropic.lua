@@ -248,12 +248,12 @@ local function upsert_activity(conversation, text, key, compact_markdown)
       and message.meta
       and message.meta.http_activity_key == key
     then
-      if message.message ~= text then
+      if message.message ~= text
+        or (compact_markdown and message.meta.compact_activity_markdown ~= compact_markdown)
+      then
         message.message = text
-        conversation:touch()
-      end
-      if compact_markdown and message.meta then
-        message.meta.compact_activity_markdown = compact_markdown
+        if compact_markdown then message.meta.compact_activity_markdown = compact_markdown end
+        conversation:touch(message)
       end
       return
     end

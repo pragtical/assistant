@@ -485,7 +485,7 @@ local function add_activity(conversation, text, key)
   local entry = key and not key:match("^thought:") and find_activity(conversation, key)
   if entry then
     entry.message = text
-    conversation:touch()
+    conversation:touch(entry)
     return entry
   end
   text = tostring(text or "")
@@ -1398,7 +1398,7 @@ function AcpBackend:handle_update(agent, conversation, msg, state, callback)
         if prior and prior.role == "user" and prior.meta and prior.meta.acp_replayed
           and (not update.messageId or prior.meta.acp_message_id == update.messageId) then
           prior.message = prior.message .. text
-          conversation:touch()
+          conversation:touch(prior)
         else conversation:add("user", text, { autosave = false, meta = { acp_message_id = update.messageId, acp_replayed = true } }) end
       end
     elseif kind == "agent_message_chunk" or kind == "agentMessageChunk" or kind == "message_chunk" then

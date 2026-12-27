@@ -218,7 +218,7 @@ function context.write_file(path, text)
   text = tostring(text or "")
   for index = 1, #text, context.FILE_CHUNK_SIZE do
     fp:write(text:sub(index, index + context.FILE_CHUNK_SIZE - 1))
-    if index % (16 * context.FILE_CHUNK_SIZE) == 0 then context.yield_ui() end
+    if (index - 1 + context.FILE_CHUNK_SIZE) % (16 * context.FILE_CHUNK_SIZE) == 0 then context.yield_ui() end
   end
   fp:close()
   context.yield_ui()

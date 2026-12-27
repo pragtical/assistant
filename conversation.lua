@@ -2,6 +2,7 @@ local core = require "core"
 local common = require "core.common"
 local config = require "core.config"
 local storage = require "core.storage"
+local Journal = require "plugins.assistant.session_journal"
 local jsonutil = require "plugins.assistant.jsonutil"
 local permission = require "plugins.assistant.permission"
 local Tool = require "plugins.assistant.tool"
@@ -109,7 +110,7 @@ end
 
 ---Save structured state through the editor's storage API.
 ---@param path string
----@param value table
+---@param value table|number
 ---@return boolean
 local function write_table(path, value)
   local module, key, directory = storage_location(path)
@@ -417,29 +418,6 @@ local function clear_journal(project_dir, id)
   if not system.get_file_info(directory) then return end
   storage.clear("data", nil, directory)
   os.remove(directory)
-end
-
-local JOURNAL_METADATA_FIELDS = {
-  "title", "agent", "backend", "model", "reasoning_effort", "collaboration_mode",
-  "local_compaction", "assistant_plan", "codex_thread_id", "acp_session_id",
-  "options", "usage", "approved_command_prefixes", "approved_tools", "status",
-  "updated_at", "project_instructions_loaded", "memories_loaded",
-  "context_snapshot", "instruction_context", "environment_context"
-}
-
-local function apply_journal_metadata(decoded, journal)
-  if type(journal.cleared) == "table" then
-    for _, field in ipairs(journal.cleared) do
-      if field ~= "id" and field ~= "project_dir" and field ~= "created_at" then
-        decoded[field] = nil
-      end
-    end
-  end
-  for key, value in pairs(journal.metadata) do
-    if key ~= "id" and key ~= "project_dir" and key ~= "created_at" then
-      decoded[key] = value
-    end
-  end
 end
 
 ---Handle raw responses path.
@@ -877,10 +855,8 @@ function Conversation:new(agent, project_dir)
   self.approved_tools = {}
   self.messages = {}
   self._unresolved_tool_call_ids = nil
-  self._session_message_count = nil
-  self._session_anchor = nil
+  self._journal = nil
   self._has_saved_session = false
-  self._journal_active = false
   self._dirty = false
   self.created_at = now()
   self.updated_at = self.created_at
@@ -902,9 +878,13 @@ function Conversation:new(agent, project_dir)
 end
 
 ---Refresh the conversation update timestamp.
-function Conversation:touch()
+---@param changed_message table|nil Existing message edited in place.
+function Conversation:touch(changed_message)
   self.updated_at = now()
   self._dirty = true
+  if changed_message and self._journal then
+    Journal.changed(self._journal, self.messages, changed_message)
+  end
 end
 
 ---Only migrate generated legacy prompts whose saved fragments still match.
@@ -973,6 +953,7 @@ function Conversation:refresh_context(agent)
       current_system_message.message = role_message
       current_system_message.meta = current_system_message.meta or {}
       current_system_message.meta.assistant_base_context = true
+      self:touch(current_system_message)
     elseif not current_system_message then
       table.insert(self.messages, 1, { role = "system", message = role_message, created_at = now(),
         meta = { assistant_base_context = true } })
@@ -1368,6 +1349,12 @@ function Conversation:message_to_markdown(msg)
   return "## " .. label .. "\n\n" .. (msg.message or "")
 end
 
+local empty_prompt = markdown_quote("Start a prompt below to begin.")
+
+function Conversation:empty_markdown()
+  return "# " .. (self.title or "Assistant Session") .. "\n\n" .. empty_prompt
+end
+
 ---Handle to markdown.
 ---@return string markdown
 function Conversation:to_markdown()
@@ -1377,9 +1364,7 @@ function Conversation:to_markdown()
     if markdown then table.insert(parts, markdown) end
     if i % 250 == 0 then yield_ui() end
   end
-  if #parts == 1 then
-    table.insert(parts, markdown_quote("Start a prompt below to begin."))
-  end
+  if #parts == 1 then return self:empty_markdown() end
   yield_ui()
   return table.concat(parts, "\n\n")
 end
@@ -1564,10 +1549,6 @@ function Conversation.from_state(state)
   conversation.instruction_context = state.instruction_context
   conversation.environment_context = state.environment_context
   conversation._unresolved_tool_call_ids = nil
-  conversation._session_message_count = nil
-  conversation._session_anchor = nil
-  conversation._has_saved_session = false
-  conversation._journal_active = false
   conversation._dirty = false
   return conversation
 end
@@ -1631,80 +1612,65 @@ function Conversation:tool_approved(name)
   return false
 end
 
----Handle save.
----@return boolean
-function Conversation:save()
-  if not self.project_dir then return false end
-  local path = Conversation.session_path(self.project_dir, self.id)
-  local state = self:to_state()
-  local ok = write_table(path, state)
-  if ok then
-    clear_journal(self.project_dir, self.id)
-    self._has_saved_session = true
-    self._session_message_count = #(self.messages or {})
-    self._session_anchor = self._session_message_count > 0
-      and self.messages[self._session_message_count] or nil
-    self._journal_active = false
-    self._dirty = false
-    upsert_index_item(
-      self.project_dir,
-      Conversation.conversations_index_path(self.project_dir),
-      conversation_index_item(state),
-      sort_conversation_items
-    )
+-- Serialize the generation check and write across editor processes. Never
+-- remove another writer's guard, including one left by an interrupted save.
+local function with_session_guard(path, callback)
+  if not mkdirp(common.dirname(path)) then return false end
+  local guard = path .. ".writing"
+  if not system.mkdir(guard) then
+    core.error("Assistant: session is busy or a write was interrupted: %s", guard)
+    return false, "session busy"
   end
-  return ok
+  local called, result, reason = pcall(callback)
+  local released, err = system.rmdir(guard)
+  if not released then core.error("Assistant: cannot release %s: %s", guard, err) end
+  if not called then error(result, 0) end
+  return result, reason
 end
 
----Persist messages appended after the last full session save.
----@return boolean
-function Conversation:save_delta()
-  if self.save ~= Conversation.save then
-    return self:save()
-  end
+-- A small write counter outlives consolidation. File timestamps alone cannot
+-- distinguish two writes of the same size within one filesystem clock tick.
+local function write_generation(path)
+  local value, err = storage.load(storage_location(path .. ".version"))
+  if value == nil and not err then return 0 end
+  if type(value) == "number" and value >= 0 and value < 2^53 and value % 1 == 0 then return value end
+  return nil
+end
+
+local function persist(self, full)
   if not self.project_dir then return false end
-  local messages = self.messages or {}
-  local base_count = self._session_message_count
-  local valid = self._has_saved_session and base_count ~= nil
-    and base_count >= 0 and base_count <= #messages
-  if valid and base_count > 0 then
-    valid = self._session_anchor ~= nil and messages[base_count] == self._session_anchor
-  end
-  if not valid then
-    return self:save()
-  end
-  local state = self:to_state()
-  local metadata, cleared = {}, {}
-  for _, field in ipairs(JOURNAL_METADATA_FIELDS) do
-    local value = state[field]
-    if value ~= nil then
-      metadata[field] = value
-    else
-      cleared[#cleared + 1] = field
+  local path = Conversation.session_path(self.project_dir, self.id)
+  local directory = Conversation.journal_dir(self.project_dir, self.id)
+  return with_session_guard(path, function()
+    local generation = write_generation(path)
+    local info = system.get_file_info(path)
+    local base = self._session_file
+    local base_changed = (not base and info)
+      or (base and (not info or base.size ~= info.size or base.modified ~= info.modified))
+    if base_changed or not generation or generation ~= (self._write_generation or 0)
+      or (self._journal and not Journal.has_head(directory, self._journal))
+    then
+      if not self._save_conflict then
+        core.error("Assistant: session %s changed on disk. Save refused; preserve unsaved work and reopen the conversation.", self.id)
+      end
+      self._save_conflict = true
+      return false, "session changed on disk"
     end
-  end
-  local journal_path = Conversation.journal_path(self.project_dir, self.id)
-  local delta_count = #messages - base_count
-  if delta_count > 0 then
-    local info = system.get_file_info(journal_path)
-    if delta_count >= 1000 or (info and tonumber(info.size) and info.size >= 8 * 1024 * 1024) then
-      return self:save()
+    -- Reserve before publishing any data. A failed save can be retried by
+    -- this writer, but older views must never reuse its segment numbers.
+    if not write_table(path .. ".version", generation + 1) then return false end
+    self._write_generation = generation + 1
+    local state = self:to_state()
+    if full then
+      state.journal_generation = make_id()
+      if not write_table(path, state) then return false end
+      self._session_file = system.get_file_info(path)
+      clear_journal(self.project_dir, self.id)
+      self._has_saved_session = true
+      self._journal = Journal.new(state)
+    elseif not Journal.save(directory, self._journal, state) then
+      return false
     end
-  end
-  local delta_messages = {}
-  for index = base_count + 1, #messages do
-    delta_messages[#delta_messages + 1] = messages[index]
-  end
-  local delta = {
-    version = 1,
-    base_count = base_count,
-    messages = delta_messages,
-    metadata = metadata,
-    cleared = cleared
-  }
-  local ok = write_table(journal_path, delta)
-  if ok then
-    self._journal_active = true
     self._dirty = false
     upsert_index_item(
       self.project_dir,
@@ -1712,8 +1678,23 @@ function Conversation:save_delta()
       conversation_index_item(state),
       sort_conversation_items
     )
+    return true
+  end)
+end
+
+---Consolidate the session and its pending journal.
+---@return boolean
+function Conversation:save()
+  return persist(self, true)
+end
+
+---Persist appended and edited messages since the last successful save.
+---@return boolean
+function Conversation:save_delta()
+  if self.save ~= Conversation.save or Journal.needs_full_save(self._journal, self.messages) then
+    return self:save()
   end
-  return ok
+  return persist(self, false)
 end
 
 ---Append raw response.
@@ -1756,7 +1737,7 @@ function Conversation:append_raw_responses(entries)
     }) .. "\n"
     for index = 1, #line, FILE_CHUNK_SIZE do
       fp:write(line:sub(index, index + FILE_CHUNK_SIZE - 1))
-      if index % (16 * FILE_CHUNK_SIZE) == 0 then yield_ui() end
+      if (index - 1 + FILE_CHUNK_SIZE) % (16 * FILE_CHUNK_SIZE) == 0 then yield_ui() end
     end
   end
   fp:close()
@@ -1775,33 +1756,37 @@ end
 ---@param project_dir string|nil
 ---@return assistant.Conversation|nil
 function Conversation.load(id, project_dir)
+  project_dir = project_dir_or_default(project_dir)
   local path = Conversation.session_path(project_dir, id)
+  local generation = write_generation(path)
+  if not generation then
+    core.error("Assistant: invalid session write generation: %s.version", path)
+    return nil, "invalid write generation"
+  end
+  if system.get_file_info(path .. ".writing") then
+    core.error("Assistant: session is busy or a write was interrupted: %s.writing", path)
+    return nil, "session busy"
+  end
+  local info = system.get_file_info(path)
   local decoded = load_table(path)
   if type(decoded) ~= "table" then return nil end
-  decoded.project_dir = decoded.project_dir or project_dir
-  local main_count = type(decoded.messages) == "table" and #decoded.messages or 0
-  local journal = load_table(Conversation.journal_path(decoded.project_dir, decoded.id or id))
-  local journal_applied = false
-  if type(journal) == "table" and journal.base_count == main_count
-    and type(journal.messages) == "table" and type(journal.metadata) == "table"
-    and tostring(journal.metadata.updated_at or "") >= tostring(decoded.updated_at or "")
-  then
-    decoded.messages = decoded.messages or {}
-    for index = 1, #journal.messages do
-      decoded.messages[main_count + index] = journal.messages[index]
-    end
-    apply_journal_metadata(decoded, journal)
-    journal_applied = true
+  decoded.project_dir = project_dir
+  decoded.messages = decoded.messages or {}
+  local journal, reason = Journal.restore(Conversation.journal_dir(decoded.project_dir, id), decoded)
+  if not journal then
+    core.error("Assistant: %s for %s; saved files left intact", reason, id)
+    return nil, reason
+  end
+  if generation ~= write_generation(path) or system.get_file_info(path .. ".writing") then
+    core.error("Assistant: session %s changed during load; reopen the conversation", id)
+    return nil
   end
   local conversation = Conversation.from_state(decoded)
-  if conversation then
-    conversation._has_saved_session = true
-    conversation._session_message_count = main_count
-    conversation._session_anchor = main_count > 0
-      and conversation.messages[main_count] or nil
-    conversation._journal_active = journal_applied
-    conversation._dirty = false
-  end
+  conversation._session_file = info
+  conversation._write_generation = generation
+  conversation._has_saved_session = true
+  conversation._journal = journal
+  conversation._dirty = false
   return conversation
 end
 
@@ -1817,14 +1802,8 @@ function Conversation.list(project_dir)
   local function load_item(path)
     local decoded = load_table(path)
     if type(decoded) ~= "table" then return nil end
-    local main_count = type(decoded.messages) == "table" and #decoded.messages or 0
-    local journal = load_table(Conversation.journal_path(decoded.project_dir or project_dir, decoded.id))
-    if type(journal) == "table" and journal.base_count == main_count
-      and type(journal.metadata) == "table"
-      and tostring(journal.metadata.updated_at or "") >= tostring(decoded.updated_at or "")
-    then
-      apply_journal_metadata(decoded, journal)
-    end
+    if not sanitize_id(decoded.id) then return nil end
+    Journal.restore(Conversation.journal_dir(project_dir, decoded.id), decoded, true)
     return decoded
   end
   return rebuild_index(project_dir, dir, index_path, conversation_index_item, sort_conversation_items, load_item)
@@ -1837,9 +1816,11 @@ end
 function Conversation.delete(id, project_dir)
   project_dir = project_dir_or_default(project_dir)
   local path = Conversation.session_path(project_dir, id)
-  if system.get_file_info(path) then
+  if not system.get_file_info(path) then return false end
+  return with_session_guard(path, function()
     storage.clear(storage_location(path))
     if system.get_file_info(path) then return false end
+    storage.clear(storage_location(path .. ".version"))
     clear_journal(project_dir, id)
     local raw_path = Conversation.raw_responses_path(project_dir, id)
     if system.get_file_info(raw_path) then
@@ -1847,8 +1828,7 @@ function Conversation.delete(id, project_dir)
     end
     remove_index_item(project_dir, Conversation.conversations_index_path(project_dir), id, sort_conversation_items)
     return true
-  end
-  return false
+  end)
 end
 
 return Conversation

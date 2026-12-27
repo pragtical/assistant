@@ -625,7 +625,7 @@ local function upsert_activity(conversation, text, key)
     index.count, index.tail = #messages, messages[#messages]
     local found = index.entries[key]
     if found and messages[found.index] == found.entry then
-      found.entry.message = text; conversation:touch(); return
+      found.entry.message = text; conversation:touch(found.entry); return
     end
   end
   local last = conversation:last()
@@ -634,7 +634,7 @@ local function upsert_activity(conversation, text, key)
     and (last.message == text or (key and last.meta and last.meta.appserver_activity_key == key))
   then
     last.message = text
-    conversation:touch()
+    conversation:touch(last)
     return
   end
   conversation:add("activity", text, {
@@ -921,6 +921,7 @@ local function apply_message(agent, conversation, msg, state, callback)
       end
       if not entry then entry = conversation:add("user", table.concat(text, "\n"), { autosave = false, meta = {} }) end
       entry.meta.codex_item_id, entry.meta.codex_client_id = item.id, item.clientId
+      conversation:touch(entry)
       emit_update(callback, state, state.response, { event = "activity_update", partial = true, force_transcript = true }, true)
     elseif type(item) == "table" and (item.type == "commandExecution" or item.type == "command") then
       state.command_items = state.command_items or {}

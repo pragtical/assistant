@@ -62,6 +62,14 @@ are stored under `.pragtical/assistant/sessions/` and
 `.pragtical/assistant/memories/` respectively.
 Sessions, memories, and their indexes use `core.storage`; raw logs remain JSONL.
 
+If another view has saved the same conversation, the older view cannot
+overwrite it. Preserve any unsaved text before closing that view, then reopen
+the conversation. If an interrupted save leaves a `.lua.writing` directory,
+first close all editor instances using the project and back up the sessions
+directory. Remove only the empty guard directory. If journal metadata is
+missing, keep the `.pending` directory intact and restore the matching session
+and journal together from a backup.
+
 HTTP conversations pick up edits or removal of `AGENTS.md` as hidden instruction
 updates without rewriting earlier messages. Unchanged instructions are not
 resent after each request or when resuming a session.

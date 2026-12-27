@@ -3105,6 +3105,81 @@ test.describe("assistant prompt view", function()
     test.equal(view.conversation.messages[6].message, "listed files")
   end)
 
+  local function start_test_turn()
+    local agent = Ollama()
+    local conversation = Conversation(agent, assistant_test_temp_path("prompt-turn"))
+    conversation.title = "Existing title"
+    local callback
+    local view = PromptView({
+      agent = agent,
+      conversation = conversation,
+      backend = { send = function(_, _, _, cb) callback = cb end }
+    })
+    view:dispatch_prompt_turn("inspect")
+    return view, conversation, callback
+  end
+
+  test.it("replaces the empty transcript when submitting the first prompt", function()
+    local view, conversation = start_test_turn()
+    test.equal(view.transcript:get_text(), conversation:to_markdown())
+  end)
+
+  test.it("persists a response finalized after a mid-stream workspace save", function()
+    local view, conversation, callback = start_test_turn()
+    callback(true, nil, "first", { partial = true })
+    local state = view:get_state()
+    callback(true, nil, "first and last", { done = true, provider_reasoning_content = "reasoning" })
+    local loaded = Conversation.load(state.id, state.project_dir)
+    test.equal(loaded:last().message, "first and last")
+    test.equal(loaded:last().meta.provider_reasoning_content, "reasoning")
+    Conversation.delete(conversation.id, conversation.project_dir)
+  end)
+
+  test.it("journals completed tool batches before the next reply with or without queued input", function()
+    local view, conversation, callback = start_test_turn()
+    view:get_state()
+    local saves = 0
+    conversation.save_delta = function(this)
+      saves = saves + 1
+      return Conversation.save_delta(this)
+    end
+    for i = 1, 2 do
+      if i == 2 then view:queue_prompt("follow up") end
+      conversation:add("tool_call", "call " .. i, { autosave = false })
+      conversation:add("tool_result", "result " .. i, { autosave = false })
+      callback(true, nil, nil, { event = "tool_batch_complete" })
+      test.equal(saves, i)
+      test.not_nil(system.get_file_info(Conversation.journal_path(conversation.project_dir, conversation.id)))
+      local loaded = Conversation.load(conversation.id, conversation.project_dir)
+      test.equal(#loaded.messages, #conversation.messages)
+      test.equal(loaded.messages[#loaded.messages - (i == 2 and 2 or 0)].message, "result " .. i)
+    end
+    Conversation.delete(conversation.id, conversation.project_dir)
+  end)
+
+  test.it("renders intervening activities before reasoning and assistant streams", function()
+    local view, conversation, callback = start_test_turn()
+    conversation:add("activity", "First activity", { autosave = false })
+    conversation:add("activity", "Reasoning\n\nConsidering", { autosave = false })
+    callback(true, nil, "", { event = "activity_update", partial = true })
+    callback(true, nil, "", { event = "activity_update", done = true })
+    test.equal(view.transcript:get_text(), conversation:to_markdown())
+    conversation:add("activity", "Second activity", { autosave = false })
+    callback(true, nil, "Par", { partial = true })
+    callback(true, nil, "Partial response", { done = true })
+    test.equal(view.transcript:get_text(), conversation:to_markdown())
+    test.equal(view.transcript_markdown_text, view.transcript:get_text())
+    Conversation.delete(conversation.id, conversation.project_dir)
+  end)
+
+  test.it("renders intervening activities before a non-streaming response", function()
+    local view, conversation, callback = start_test_turn()
+    conversation:add("activity", "Checking files", { autosave = false })
+    callback(true, nil, "Done", { done = true })
+    test.equal(view.transcript:get_text(), conversation:to_markdown())
+    Conversation.delete(conversation.id, conversation.project_dir)
+  end)
+
   test.it("saves only incremental session data during a tool round", function()
     local old_enter = RequestPanel.enter
     RequestPanel.enter = function() end

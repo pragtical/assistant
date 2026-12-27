@@ -1229,14 +1229,11 @@ function PromptView:ensure_streaming_assistant_heading()
 
   local previous = self.transcript_markdown_text or ""
   local prefix = self:get_transcript_delta_before(self.pending_assistant)
-  local base = previous
-  if prefix and prefix ~= "" then
-    base = previous ~= "" and (previous .. "\n\n" .. prefix) or prefix
-  end
+  local base = previous .. prefix
   local heading = "## Assistant\n\n"
   local markdown = (base ~= "" and "\n\n" or "") .. heading
   self.streaming_assistant_base_markdown = base
-  self.transcript:append_text(markdown)
+  self.transcript:append_text(prefix .. markdown)
   self.transcript_markdown_text = base .. markdown
   -- The rendered view now contains a temporary assistant heading, but the
   -- streamed body is held by MarkdownView as partial text rather than in
@@ -1299,15 +1296,12 @@ function PromptView:update_streaming_activity_transcript()
     follow_bottom = self:with_transcript_scroll_policy(function()
       local previous = self.transcript_markdown_text or ""
       local prefix = self:get_transcript_delta_before(message)
-      local base = previous
-      if prefix and prefix ~= "" then
-        base = previous ~= "" and (previous .. "\n\n" .. prefix) or prefix
-      end
+      local base = previous .. prefix
       local heading = (base ~= "" and "\n\n" or "") .. "## Reasoning\n\n"
       self.streaming_activity_base_markdown = base
       self.streaming_activity_partial_message = message
       self.streaming_activity_heading_committed = true
-      self.transcript:append_text(heading)
+      self.transcript:append_text(prefix .. heading)
       self.transcript_markdown_text = base .. heading
       self.transcript_snapshot = nil
       self.force_transcript_set = true
@@ -1390,7 +1384,8 @@ function PromptView:commit_streaming_transcript(assistant_message)
       commit_body = markdown
     end
   else
-    appended_markdown = (previous ~= "" and "\n\n" or "") .. markdown
+    local prefix = self:get_transcript_delta_before(assistant_message)
+    appended_markdown = prefix .. ((previous ~= "" or prefix ~= "") and "\n\n" or "") .. markdown
   end
   local final_markdown = previous .. appended_markdown
   local follow_bottom = self:with_transcript_scroll_policy(function()
@@ -1480,27 +1475,25 @@ function PromptView:make_transcript_snapshot(up_to_index)
   }
 end
 
----Return markdown for messages between the transcript snapshot and a target message.
+---Return the append-ready markdown between the transcript snapshot and a target message.
 ---@param target table|nil
----@return string|nil delta
+---@return string delta
 function PromptView:get_transcript_delta_before(target)
   local conversation = self.conversation
-  if not conversation then return nil end
+  if not conversation then return "" end
   local messages = conversation.messages or {}
   local index = find_message_index(messages, target)
-  if not index then return nil end
+  if not index then return "" end
   local snapshot = self.transcript_snapshot
-  if not snapshot or snapshot.title ~= conversation.title then return nil end
-  if snapshot.count == index - 1 then return "" end
-  if snapshot.count > index - 1 then return nil end
+  if not snapshot or snapshot.title ~= conversation.title or snapshot.count >= index - 1 then return "" end
   if snapshot.count > 0 then
     local anchor = messages[snapshot.count]
-    if anchor ~= snapshot.last or anchor.role ~= snapshot.last_role then return nil end
-    if anchor.message ~= snapshot.last_message then return nil end
+    if anchor ~= snapshot.last or anchor.role ~= snapshot.last_role then return "" end
+    if anchor.message ~= snapshot.last_message then return "" end
     if anchor.role == "activity"
       and conversation:message_to_markdown(anchor) ~= snapshot.last_markdown
     then
-      return nil
+      return ""
     end
   end
   local parts = {}
@@ -1508,7 +1501,8 @@ function PromptView:get_transcript_delta_before(target)
     local markdown = conversation:message_to_markdown(messages[message_index])
     if markdown then parts[#parts + 1] = markdown end
   end
-  return table.concat(parts, "\n\n")
+  if #parts == 0 then return "" end
+  return ((self.transcript_markdown_text or "") ~= "" and "\n\n" or "") .. table.concat(parts, "\n\n")
 end
 
 ---Return the conversation markdown.
@@ -1571,7 +1565,7 @@ function PromptView:get_conversation_markdown()
         self.pending_transcript_snapshot = self:make_transcript_snapshot()
         return markdown
       end
-    elseif count > snapshot.count then
+    elseif count > snapshot.count and cached ~= conversation:empty_markdown() then
       local anchor_ok = snapshot.count == 0
         or (messages[snapshot.count] == snapshot.last
           and snapshot.last.role == snapshot.last_role)
@@ -2001,7 +1995,9 @@ function PromptView:dispatch_prompt_turn(text)
     end
     if ok and meta and meta.event == "tool_batch_complete" then
       finalize_pending_assistant()
-      self:deliver_queued_prompts()
+      if not self:deliver_queued_prompts() then
+        self.conversation:save_delta()
+      end
       return
     end
     if ok and meta and meta.event == "context_compaction" then
@@ -2126,7 +2122,7 @@ function PromptView:dispatch_prompt_turn(text)
         self.pending_assistant.meta = self.pending_assistant.meta or {}
         self.pending_assistant.meta.provider_content = meta.provider_content
       end
-      self.conversation:touch()
+      self.conversation:touch(self.pending_assistant)
       if meta and meta.done then
         self:commit_streaming_transcript(self.pending_assistant)
         self.pending_assistant = nil

@@ -116,13 +116,26 @@ cutoff; later updates must not replace those retained messages. Legacy generated
 prompts may be migrated once only when their saved fragment hashes still match.
 
 Do not persist secrets or transient HTTP/process handles in saved sessions.
-Automatic persistence during active turns uses `Conversation:save_delta()`, which
-writes appended messages and metadata to a project-local pending journal under
-`.pragtical/assistant/sessions/<id>.pending/` instead of rewriting the full
-session file. Full `Conversation:save()` consolidates the journal on explicit
-saves, view/workspace shutdown, and when the pending journal becomes large. Do
-not reintroduce full session saves on each tool call/result or duplicate
-backend save-after-done calls.
+Automatic persistence during active turns uses `Conversation:save_delta()`.
+`session_journal.lua` writes numbered segments under
+`.pragtical/assistant/sessions/<id>.pending/data/`. Each contains only newly
+appended messages and edits; call `conversation:touch(entry)` after modifying
+a saved message in place. Publish the next alternating metadata head only
+after its segment succeeds. Metadata-only saves need no segment. Replay only
+complete revisions matching the base generation. Never rewrite prior segments
+or persist runtime journal bookkeeping in messages.
+
+Full `Conversation:save()` consolidates on explicit and workspace saves. The
+next delta also consolidates after 512 segments or 32 MiB of segment data,
+or if the saved message order is invalidated. Save once per completed tool
+batch, including any delivered queued input. Do not reintroduce full session
+saves on each tool call/result or duplicate backend save-after-done calls.
+
+All session writers and deletion share the per-session `.lua.writing` directory
+guard. Compare the loaded `.lua.version` counter under that guard and reserve
+the next value before writing either a segment or a full session. This counter
+tracks write attempts, not committed journal revisions. Do not reset it during
+consolidation. Never open the base alone if journal segments lack valid metadata.
 
 Rendered transcript updates must stay incremental for appended messages,
 streaming commits, and finalized activity; avoid `Conversation:to_markdown()` or

@@ -1,6 +1,7 @@
 local test = require "core.test"
 dofile("tests/helper.inc")
 local config = require "core.config"
+local json = require "core.json"
 local Conversation = require "plugins.assistant.conversation"
 local AppServerBackend = require "plugins.assistant.backend.appserver"
 local Codex = require "plugins.assistant.agent.codex"
@@ -19,6 +20,7 @@ local function fake_proc(stdout_chunks, stderr_chunks, code)
     stdout_chunks = stdout_chunks or {},
     stderr_chunks = stderr_chunks or {},
     writes = {},
+    requests = {},
     code = code or 0,
     killed = false
   }
@@ -30,6 +32,11 @@ local function fake_proc(stdout_chunks, stderr_chunks, code)
       self.killed = true
       return ""
     end
+    -- A persistent reader may poll before the sending coroutine runs.
+    -- Do not deliver a scripted RPC reply before its request was written.
+    local ok, msg = pcall(json.decode, self.stdout_chunks[1])
+    if ok and type(msg) == "table" and msg.id and not msg.method
+      and not self.requests[tostring(msg.id)] then return "" end
     return table.remove(self.stdout_chunks, 1)
   end
   function proc:read_stderr()
@@ -37,6 +44,10 @@ local function fake_proc(stdout_chunks, stderr_chunks, code)
   end
   function proc:write(data)
     table.insert(self.writes, data)
+    local ok, msg = pcall(json.decode, data)
+    if ok and type(msg) == "table" and msg.method and msg.id then
+      self.requests[tostring(msg.id)] = true
+    end
     return #data
   end
   function proc:terminate()
@@ -332,9 +343,9 @@ test.describe("assistant app-server backend", function()
     local statuses = {}
 
     local original_set_status = conversation.set_status
-    conversation.set_status = function(this, status)
+    conversation.set_status = function(this, status, options)
       table.insert(statuses, status)
-      return original_set_status(this, status)
+      return original_set_status(this, status, options)
     end
 
     backend:send(agent, conversation, function() end)

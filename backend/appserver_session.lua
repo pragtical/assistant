@@ -37,7 +37,7 @@ function M.install(Class, h)
       if not entry then
         entry = conversation:add("assistant", response, { autosave = false, meta = { codex_item_id = id } })
         if id then self.idle_assistants[id] = entry end
-      else entry.message = response; conversation:touch() end
+      else entry.message = response; conversation:touch(entry) end
       if meta.item_completed then conversation:save_delta() end
     end
     if self.on_event then self.on_event(ok, err, response, meta) end
@@ -273,14 +273,16 @@ function M.install(Class, h)
     local state = new_state(self, callback)
     state.before_steering_delivery = function() h.flush_ui(callback, state) end
     self.event_agent, self.event_conversation, self.event_state, self.turn_state = agent, conversation, state, state
-    conversation:set_status("starting")
     local client_id = queued_client_id or (conversation.id .. ":user:" .. tostring(#conversation.messages))
     for i = #conversation.messages, 1, -1 do
       local message = conversation.messages[i]
       if message.role == "user" and not (message.meta and message.meta.provider_only) then
-        message.meta = message.meta or {}; message.meta.codex_client_id = client_id; break
+        message.meta = message.meta or {}; message.meta.codex_client_id = client_id
+        conversation:touch(message)
+        break
       end
     end
+    conversation:set_status("starting")
     core.add_background_thread(function()
       local ok, err = self:connect(agent, conversation)
       if ok then ok, err = self:load_thread(agent, conversation) end
